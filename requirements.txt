@@ -1,0 +1,6 @@
+google-genai>=1.20
+pysrt>=1.1.2
+python-dotenv>=1.0
+scikit-learn>=1.4
+tqdm>=4.66
+pytest>=8
