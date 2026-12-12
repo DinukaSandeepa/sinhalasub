@@ -226,8 +226,8 @@ class Translator:
                     return m
         return None
 
-    def _call(self, prompt: str, temperature: float | None = None) -> dict[int, str]:
-        lines = self._generate(prompt, list[Line], self.system, temperature=temperature) or []
+    def _call(self, prompt: str, temperature: float | None = None, model: str | None = None) -> dict[int, str]:
+        lines = self._generate(prompt, list[Line], self.system, model=model, temperature=temperature) or []
         # the model sometimes writes an HTML <br> instead of the requested "\\n"
         return {ln.id: re.sub(r"\s*<br\s*/?>\s*", "\n", ln.si.replace("\\n", "\n"), flags=re.I).strip()
                 for ln in lines}
@@ -295,9 +295,29 @@ class Translator:
                            "\n".join(f"id {i}: EN {dict(batch)[i]!r} -> SI {result[i]!r}" for i in sorted(spill)))
             result.update({i: s for i, s in self._call(prompt, temperature=0).items()
                            if i in missing or i in spill})
+        result.update(self._last_try(batch, before, after, result))
         if self.review:
             result.update(self._review(batch, before, result))
         return result
+
+    def _last_try(self, batch, before, after, result: dict[int, str]) -> dict[int, str]:
+        """Lines one model keeps getting wrong (e.g. Flash Lite slipping into Tamil letters) get one try on the
+        other model; only valid answers are kept."""
+        missing = validate_translations([i for i, _ in batch], result)
+        alt = self.fallback_model if self.model != self.fallback_model else os.getenv("GEMINI_MODEL") or DEFAULT_MODEL
+        if not missing or not alt or alt == self.model:
+            return {}
+        log.warning("Last try for %d lines on %s", len(missing), alt)
+        saved = self.client, self.model  # a quota error here must not switch the whole run
+        try:
+            out = self._call(self._build_prompt([(i, t) for i, t in batch if i in missing], before, after,
+                                                examples=False), temperature=0, model=alt)
+        except RuntimeError as e:
+            log.warning("Last try failed: %s", e)
+            out = {}
+        finally:
+            self.client, self.model = saved
+        return {i: s for i, s in out.items() if i in missing and not validate_translations([i], {i: s})}
 
     def _review(self, batch, before, result: dict[int, str]) -> dict[int, str]:
         """Second pass: Gemini re-reads EN + draft SI and returns only lines it corrects."""

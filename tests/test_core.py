@@ -275,3 +275,21 @@ def test_daily_quota_rotates_keys_before_fallback_model(monkeypatch):
     t._call("a")  # k1 exhausted -> k2 main-model works
     t._call("b")  # k2 now exhausted too -> fallback model, back on k1
     assert used == [("k1", "main-model"), ("k2", "main-model"), ("k2", "main-model"), ("k1", "lite-model")]
+
+
+def test_last_try_on_other_model_for_lines_that_keep_failing(monkeypatch):
+    used = []
+
+    class FakeModels:
+        def generate_content(self, model, contents, config):
+            used.append(model)
+            items = json.loads(contents.split("Return a JSON array of {id, si}:\n")[1].split("\n")[0])
+            si = "துப்பாக்கி" if model == "lite-model" else "තුවක්කුව"  # lite keeps writing Tamil
+            return SimpleNamespace(parsed=[tr_mod.Line(id=x["id"], si=si) for x in items], text=None)
+
+    monkeypatch.setattr(tr_mod.genai, "Client", lambda api_key: SimpleNamespace(models=FakeModels()))
+    monkeypatch.setenv("GEMINI_MODEL", "main-model")
+    t = tr_mod.Translator(api_key="x", model="lite-model", dataset_path=tr_mod.Path("/nonexistent"), review=False)
+    t.fallback_model, t.min_interval = "lite-model", 0
+    assert t._translate_batch([(1, "Guns.")], [], []) == {1: "තුවක්කුව"}
+    assert used == ["lite-model"] * 4 + ["main-model"] and t.model == "lite-model"
