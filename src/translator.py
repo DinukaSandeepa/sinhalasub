@@ -122,6 +122,18 @@ class Translator:
         self.corrections = Retriever(corrections_path)  # reloaded per file, so new fixes count right away
         log.info("Model: %s | RAG examples: %d", self.model, len(self.retriever))
 
+    def spoken_sources(self) -> set[str]:
+        """Films in the dataset whose translators write spoken spelling (>= 60% of තියෙන්නෙ / කියල / තමා / මොනාද /
+        ඕනා vs their standard forms, with at least 20 such words): about 150 of ~900 films."""
+        if not hasattr(self, "_spoken"):
+            counts: dict[str, list[int]] = {}
+            for p in self.retriever.pairs:
+                c = counts.setdefault(p["source"], [0, 0])
+                c[0] += len(_SPOKEN.findall(p["output"]))
+                c[1] += len(_STANDARD.findall(p["output"]))
+            self._spoken = {s for s, (sp, st) in counts.items() if sp + st >= 20 and sp / (sp + st) >= 0.6}
+        return self._spoken
+
     # ---- prompt -----------------------------------------------------------------
     def _build_prompt(self, batch: list[tuple[int, str]], before: list[tuple[str, str]],
                       after: list[str], examples: bool = True) -> str:
@@ -458,6 +470,9 @@ def _missing_terms(en: str, si: str, terms: list[dict] | None) -> list[dict]:
             and _en_has(en, t["en"]) and _norm(t["si"]) not in _norm(si)]
 
 
+_W = r"(?<![\u0d80-\u0dff\u200d])(?:{})(?![\u0d80-\u0dff\u200d])"
+_SPOKEN = re.compile(_W.format(r"[\u0d80-\u0dff\u200d]+න්නෙ|කියල|තමා|මොනාද|ඕනා"))
+_STANDARD = re.compile(_W.format(r"[\u0d80-\u0dff\u200d]+න්නේ|කියලා|තමයි|මොනවද|ඕනේ"))
 _VOWEL_SIGN = re.compile(r"[\u0dcf-\u0ddf\u0df2\u0df3]")
 
 
