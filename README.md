@@ -50,9 +50,21 @@ How it works:
 - Lines go to Gemini in batches (default 50) with the previous 5 translated lines and next 3 English lines as context, so tone and pronouns stay consistent across batches.
 - For each batch, the TF-IDF retriever pulls the most similar EN→SI pairs from `dataset.jsonl` as few-shot style examples.
 - Output is forced to a JSON schema (`[{id, si}]`). Missing or non-Sinhala lines are re-requested; lines that still fail stay in English and are logged.
+- Every line is checked: Sinhala present, no letters from other scripts, no stray vowel signs, no English letters glued to a Sinhala word (`හැdle`). For a sentence split across two subtitles, a Sinhala/English length ratio over 1.8× on one cue and under 0.75× on the other (rare in human subtitles) means words were moved to the wrong cue. Failing lines are re-asked, up to 3 times.
+- **Review pass** (default on, `--no-review` / UI checkbox to skip): a second Gemini request per batch re-reads English + draft and returns only corrected lines: wrong word sense, wrong pronoun, lost meaning, too-rough `-පන්`/උඹ forms, words moved across split sentences. Fixes that fail the checks or move dialogue dashes are dropped. Doubles requests (a feature film ≈ 55 instead of ≈ 27); on the Gallerist opening it fixed about 8 real errors in 150 lines.
 - Requests are throttled to `GEMINI_RPM` (default 10/min, under the free-tier limit). 429/5xx errors are retried with backoff (server-suggested delay when given). Progress is saved to `<name>.si.partial.json` after every batch, so a run stopped by the daily quota resumes where it left off.
 
-Model choice: `--model` > `TUNED_MODEL_NAME` > `GEMINI_MODEL` > `gemini-3.5-flash-lite` (best free-tier quota: 15 req/min, 500/day).
+Model choice: `--model` > `TUNED_MODEL_NAME` > `GEMINI_MODEL` > `gemini-3.5-flash` (closest to human subtitles in the 8-film test). Output uses spoken spelling like popular Sri Lankan subtitlers (තියෙන්නෙ, කියල, ඕනා, තමා, මොනාද; ළ/ණ kept correct). Free-tier `gemini-3.5-flash` allows only about 20 requests a day (a film needs about 55 with the review pass). If that model's daily quota runs out or it isn't available to your key, the run switches to `GEMINI_FALLBACK_MODEL` (default `gemini-3.5-flash-lite`, larger free quota) and carries on. With extra keys in `GEMINI_API_KEYS` (from other Google Cloud projects; free quota is per project), the run first moves to the next key on the same model, and only drops to the fallback model when every key's quota is used up.
+
+## Correction memory (learning from your fixes)
+
+Every translation also writes `output_srt/<name>.si.machine.json` (what the machine produced). Fix lines in the `.si.srt` with any subtitle editor, then:
+
+```bash
+python main.py learn output_srt/<name>.si.srt
+```
+
+Changed lines (matched by start time) are stored in `data/corrections.jsonl` as English + wrong + right. When a later batch has similar English (TF-IDF similarity >= 0.35), up to 10 of them are shown to Gemini as "PAST MISTAKES ... never repeat", in both the translation and the review request. Garbled other-script text is never echoed back into the prompt. Keep `data/corrections.jsonl` under version control: it is the system's accumulated knowledge.
 
 ## Style study
 

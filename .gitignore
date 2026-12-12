@@ -11,3 +11,4 @@ data/matches*
 data/pairs_report.csv
 output_srt/*.json
 data/study/
+data/sft/

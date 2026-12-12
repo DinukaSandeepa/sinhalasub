@@ -81,6 +81,8 @@ def test_translate_file_with_fake_gemini(tmp_path, monkeypatch):
                     setting="s", tone="casual", names=[tr_mod.Pair(en="John", si="ජෝන්")],
                     relationships=[tr_mod.Relation(between="John -> Mary", address="ඔයා")], terms=[]))
             assert "John = ජෝන්" in config.system_instruction
+            if "REVIEW the draft" in contents:
+                return SimpleNamespace(parsed=[], text=None)
             calls.append(contents)
             items = json.loads(contents.split("Return a JSON array of {id, si}:\n")[1].split("\n")[0])
             # first call skips the last id to exercise the re-ask path
@@ -146,3 +148,148 @@ def test_broken_sinhala():
     assert broken_sinhala("පරණ යාළුවා, බයි!ෝ") and broken_sinhala("එ්ක")  # vowel sign after independent vowel
     assert not any(map(broken_sinhala, ["ප්‍රශ්නේ", "ශ්‍රී ලංකාව", "ක්‍ෂේත්‍රය", "ත්‍රොම්බි", "මොකක්ද?"]))
     assert validate_translations([1], {1: "ෙඔව්"}) == [1]
+
+
+def test_mixed_word():
+    from src.utils import mixed_word, validate_translations
+    assert mixed_word("සල්ලිකාරයෙක්ව හැdle කරන්න") and mixed_word("FBIයට")
+    assert not mixed_word("AC එක කැඩුණා") and not mixed_word("ඒසී එක")
+    assert validate_translations([1, 2], {1: "හැdle කරන්න", 2: "හරි"}) == [1]
+
+
+def test_review_applies_fixes_but_keeps_dashes(tmp_path, monkeypatch):
+    src = tmp_path / "movie_en.srt"
+    src.write_text(EN, encoding="utf-8")
+
+    class FakeModels:
+        def generate_content(self, model, contents, config):
+            if "REVIEW the draft" in contents:  # fix id 1; id 2's "fix" adds a speaker dash -> must be rejected
+                return SimpleNamespace(parsed=[tr_mod.Line(id=1, si="හොඳයි"), tr_mod.Line(id=2, si="- වැරදි")],
+                                       text=None)
+            items = json.loads(contents.split("Return a JSON array of {id, si}:\n")[1].split("\n")[0])
+            return SimpleNamespace(parsed=[tr_mod.Line(id=x["id"], si="කෙටුම්පත") for x in items], text=None)
+
+    monkeypatch.setattr(tr_mod.genai, "Client", lambda api_key: SimpleNamespace(models=FakeModels()))
+    monkeypatch.setattr(tr_mod.Retriever, "search", lambda self, q, **kw: [])
+    t = tr_mod.Translator(api_key="x", dataset_path=tmp_path / "none.jsonl", batch_size=2)
+    out = t.translate_file(src, tmp_path / "out.si.srt", use_brief=False)
+    assert [s.text for s in load_clean_srt(out)] == ["හොඳයි", "කෙටුම්පත", "කෙටුම්පත", "කෙටුම්පත"]
+
+
+def test_spilled_detects_words_moved_across_split_sentence():
+    from src.translator import _spilled
+    batch = [(1, "The cow's gaze is my own,"), (2, "reminding me that we're all just one look, one meal away"),
+             (3, "from the abyss.")]
+    moved = {1: "ගවයෙක් මාව දිහා බලන් ඉන්නවා වගේ, මතක් කරලා දෙනවා අපි හැමෝම එක බැල්මකින්,",
+             2: "එක වේලකින් ඈත් වෙලා ඉන්නේ කියලා", 3: "අගාධයකින්."}
+    fine = {1: "ඒ හරකාගේ බැල්ම මගේම තමයි,", 2: "මතක් කරනවා අපි හැමෝම එක බැල්මක්, එක වේලක් දුරින්",
+            3: "අගාධයේ ඉඳන්."}
+    assert _spilled(batch, moved) == {1, 2} and _spilled(batch, fine) == set()
+
+
+def test_learn_from_hand_edits_and_show_past_mistakes(tmp_path, monkeypatch):
+    import pysrt
+    from src.corrections import learn
+    src = tmp_path / "movie_en.srt"
+    src.write_text(EN, encoding="utf-8")
+    store = tmp_path / "corrections.jsonl"
+    prompts = []
+
+    class FakeModels:
+        def generate_content(self, model, contents, config):
+            prompts.append(contents)
+            if "REVIEW the draft" in contents:
+                return SimpleNamespace(parsed=[], text=None)
+            items = json.loads(contents.split("Return a JSON array of {id, si}:\n")[1].split("\n")[0])
+            return SimpleNamespace(parsed=[tr_mod.Line(id=x["id"], si="ඔබ කොහෙද යන්නේ") for x in items], text=None)
+
+    monkeypatch.setattr(tr_mod.genai, "Client", lambda api_key: SimpleNamespace(models=FakeModels()))
+    monkeypatch.setattr(tr_mod.Retriever, "search", tr_mod.Retriever.search)  # real search, empty dataset
+    t = tr_mod.Translator(api_key="x", dataset_path=tmp_path / "none.jsonl", batch_size=4, corrections_path=store)
+    out = t.translate_file(src, tmp_path / "out.si.srt", use_brief=False)
+    assert (tmp_path / "out.si.machine.json").exists()
+    assert not any("PAST MISTAKES" in p for p in prompts)  # nothing learned yet
+
+    subs = pysrt.open(str(out), encoding="utf-8")
+    subs[0].text = "ඔයා කොහෙද යන්නේ?"  # the human fix
+    subs[1].text = "not sinhala"       # ignored: not clean Sinhala
+    subs.save(str(out), encoding="utf-8")
+    assert learn(out, store) == 1 and learn(out, store) == 0  # deduplicated
+
+    prompts.clear()
+    t.translate_file(src, tmp_path / "again.si.srt", use_brief=False)
+    first = prompts[0]
+    assert "PAST MISTAKES" in first and "WRONG: ඔබ කොහෙද යන්නේ" in first and "RIGHT: ඔයා කොහෙද යන්නේ?" in first
+    assert any("PAST MISTAKES" in p and "REVIEW the draft" in p for p in prompts)
+
+
+def test_call_turns_html_br_into_line_break():
+    t = tr_mod.Translator.__new__(tr_mod.Translator)
+    t.system = ""
+    t._generate = lambda *a, **k: [tr_mod.Line(id=1, si="ඒක වැඩ කරයිද<br>මට අදහසක් නෑ"),
+                                   tr_mod.Line(id=2, si="හරි<BR />යමු")]
+    assert t._call("x") == {1: "ඒක වැඩ කරයිද\nමට අදහසක් නෑ", 2: "හරි\nයමු"}
+
+
+def test_daily_quota_switches_to_fallback_model(monkeypatch):
+    from google.genai import errors
+    used = []
+
+    class FakeModels:
+        def generate_content(self, model, contents, config):
+            used.append(model)
+            if model == "main-model":
+                raise errors.ClientError(429, {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED",
+                                                         "message": "GenerateRequestsPerDayPerProjectPerModel"}})
+            return SimpleNamespace(parsed=[tr_mod.Line(id=1, si="හරි")], text=None)
+
+    monkeypatch.setattr(tr_mod.genai, "Client", lambda api_key: SimpleNamespace(models=FakeModels()))
+    t = tr_mod.Translator(api_key="x", model="main-model", dataset_path=tr_mod.Path("/nonexistent"))
+    t.fallback_model, t.min_interval = "lite-model", 0
+    assert t._call("x") == {1: "හරි"} and used == ["main-model", "lite-model"] and t.model == "lite-model"
+
+
+def test_daily_quota_rotates_keys_before_fallback_model(monkeypatch):
+    from google.genai import errors
+    used, dead = [], {("k1", "main-model"), ("k2", "main-model")}
+    calls = {"n": 0}
+
+    def client(api_key):
+        class FakeModels:
+            def generate_content(self, model, contents, config):
+                used.append((api_key, model))
+                calls["n"] += 1
+                # key 2 still has main-model quota for one request
+                if (api_key, model) in dead and not (api_key == "k2" and calls["n"] == 2):
+                    raise errors.ClientError(429, {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED",
+                                                             "message": "GenerateRequestsPerDayPerProjectPerModel"}})
+                return SimpleNamespace(parsed=[tr_mod.Line(id=1, si="හරි")], text=None)
+        return SimpleNamespace(models=FakeModels())
+
+    monkeypatch.setattr(tr_mod.genai, "Client", client)
+    monkeypatch.setenv("GEMINI_API_KEY", "k1")
+    monkeypatch.setenv("GEMINI_API_KEYS", "k2, k1")  # duplicates ignored
+    t = tr_mod.Translator(model="main-model", dataset_path=tr_mod.Path("/nonexistent"))
+    t.fallback_model, t.min_interval = "lite-model", 0
+    assert len(t.clients) == 2
+    t._call("a")  # k1 exhausted -> k2 main-model works
+    t._call("b")  # k2 now exhausted too -> fallback model, back on k1
+    assert used == [("k1", "main-model"), ("k2", "main-model"), ("k2", "main-model"), ("k1", "lite-model")]
+
+
+def test_last_try_on_other_model_for_lines_that_keep_failing(monkeypatch):
+    used = []
+
+    class FakeModels:
+        def generate_content(self, model, contents, config):
+            used.append(model)
+            items = json.loads(contents.split("Return a JSON array of {id, si}:\n")[1].split("\n")[0])
+            si = "துப்பாக்கி" if model == "lite-model" else "තුවක්කුව"  # lite keeps writing Tamil
+            return SimpleNamespace(parsed=[tr_mod.Line(id=x["id"], si=si) for x in items], text=None)
+
+    monkeypatch.setattr(tr_mod.genai, "Client", lambda api_key: SimpleNamespace(models=FakeModels()))
+    monkeypatch.setenv("GEMINI_MODEL", "main-model")
+    t = tr_mod.Translator(api_key="x", model="lite-model", dataset_path=tr_mod.Path("/nonexistent"), review=False)
+    t.fallback_model, t.min_interval = "lite-model", 0
+    assert t._translate_batch([(1, "Guns.")], [], []) == {1: "තුවක්කුව"}
+    assert used == ["lite-model"] * 4 + ["main-model"] and t.model == "lite-model"
