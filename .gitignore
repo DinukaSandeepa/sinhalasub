@@ -7,3 +7,7 @@ data/raw_pairs/*.srt
 data/dataset.jsonl
 input_srt/*.srt
 output_srt/*.srt
+data/matches*
+data/pairs_report.csv
+output_srt/*.json
+data/study/

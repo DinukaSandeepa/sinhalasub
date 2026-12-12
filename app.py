@@ -1,0 +1,200 @@
+"""Web UI for the translator.  Run:  streamlit run app.py"""
+import json
+import os
+import re
+from pathlib import Path
+
+import pandas as pd
+import streamlit as st
+from dotenv import load_dotenv
+
+load_dotenv()
+
+from src.movie_context import TMDB  # noqa: E402
+from src.translator import DEFAULT_MODEL, Translator  # noqa: E402
+from src.utils import guess_media, load_clean_srt  # noqa: E402
+
+IN, OUT = Path("input_srt"), Path("output_srt")
+IN.mkdir(exist_ok=True)
+OUT.mkdir(exist_ok=True)
+POSTER = "https://image.tmdb.org/t/p/w154"
+WIDE = {c: st.column_config.TextColumn(width="medium") for c in ("EN", "SI")}
+
+st.set_page_config(page_title="Sinhala Sub Translator", layout="wide")
+
+
+@st.cache_resource(show_spinner="Loading example dataset (about 20 s, first time only)...")
+def get_translator(model: str) -> Translator:
+    return Translator(model=model)
+
+
+@st.cache_data(show_spinner=False, ttl=3600)
+def tmdb_search(kind: str, title: str, year: str) -> list[dict]:
+    return TMDB().search(kind, title, year or None)
+
+
+def out_name(stem: str) -> str:
+    return f"{stem.removesuffix('_en').removesuffix('.en')}.si"
+
+
+def download(path: Path, label: str, key: str):
+    st.download_button(label, path.read_bytes(), file_name=path.name, key=key, use_container_width=True)
+
+
+tmdb = TMDB()
+
+# ---- sidebar: settings + finished files -------------------------------------
+with st.sidebar:
+    st.header("Settings")
+    model = st.text_input("Gemini model", os.getenv("TUNED_MODEL_NAME") or os.getenv("GEMINI_MODEL") or DEFAULT_MODEL)
+    batch_size = st.slider("Lines per request", 20, 100, 50, 10,
+                           help="Bigger = fewer requests (free tier: 500/day) but more lines redone if one fails.")
+    st.caption(f"TMDB: {'on' if tmdb.enabled else 'off, set TMDB_API_KEY in .env'}  |  "
+               f"limit {os.getenv('GEMINI_RPM', '10')} requests/min")
+    st.divider()
+    st.header("Finished")
+    done = sorted(OUT.glob("*.si.srt"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if not done:
+        st.caption("Nothing yet.")
+    for p in done:
+        download(p, p.name, key=f"side-{p.name}")
+
+st.title("Sinhala Subtitle Translator")
+st.caption("English subtitles → casual spoken Sri Lankan Sinhala (කටවහර), with Gemini.")
+
+# ---- 1. file -------------------------------------------------------------------
+st.subheader("1. Subtitle file")
+c1, c2 = st.columns(2)
+up = c1.file_uploader("Upload English subtitle", type=["srt", "ass", "ssa"])
+if up:
+    safe = re.sub(r"[^A-Za-z0-9._-]+", ".", Path(up.name).name).strip(".") or "upload.srt"
+    dest = IN / safe
+    if not dest.exists() or dest.read_bytes() != up.getvalue():
+        dest.write_bytes(up.getvalue())
+    st.session_state.file = dest.name
+inputs = sorted(p.name for p in IN.iterdir() if p.suffix.lower() in (".srt", ".ass", ".ssa"))
+if not inputs:
+    st.info("Upload a subtitle to start.")
+    st.stop()
+current = st.session_state.get("file")
+choice = c2.selectbox("…or pick one from input_srt/", inputs,
+                      index=inputs.index(current) if current in inputs else 0)
+in_path = IN / choice
+name = out_name(in_path.stem)
+out_path, brief_path = OUT / f"{name}.srt", OUT / f"{name}.brief.json"
+partial_path = OUT / f"{name}.partial.json"
+try:
+    subs = load_clean_srt(in_path)
+except Exception as e:
+    st.error(f"Can't read {choice}: {e}")
+    st.stop()
+st.caption(f"{len(subs)} dialogue lines after cleaning")
+
+# ---- 2. TMDB -------------------------------------------------------------------
+st.subheader("2. Which movie / show is it?")
+override = None
+if not tmdb.enabled:
+    st.caption("TMDB is off. Translation still works, with less context.")
+else:
+    g = guess_media(in_path.stem)
+    c1, c2, c3 = st.columns([1, 3, 1])
+    kind = c1.radio("Type", ["movie", "tv"], index=1 if g["season"] else 0, horizontal=True,
+                    key=f"kind-{choice}")
+    title = c2.text_input("Title", g["title"].title(), key=f"title-{choice}")
+    year = c3.text_input("Year", g["year"] or "", key=f"year-{choice}")
+    try:
+        hits = tmdb_search(kind, title, year)[:8]
+    except Exception as e:
+        hits = []
+        st.warning(f"TMDB search failed: {e}")
+    options = ["skip"] + [f"{kind}:{h['id']}" for h in hits]
+    labels = {"skip": "None of these / skip TMDB"}
+    for h in hits:
+        y = (h.get("release_date") or h.get("first_air_date") or "")[:4]
+        labels[f"{kind}:{h['id']}"] = f"{h.get('title') or h.get('name')} ({y or '?'})"
+    pick = st.radio("Match", options, index=1 if hits else 0, format_func=labels.get,
+                    key=f"pick-{choice}-{kind}-{title}-{year}")
+    if pick != "skip":
+        override = pick
+        h = next(h for h in hits if f"{kind}:{h['id']}" == pick)
+        c1, c2 = st.columns([1, 6])
+        if h.get("poster_path"):
+            c1.image(POSTER + h["poster_path"])
+        c2.write(h.get("overview") or "_No overview._")
+
+# ---- 3. brief ------------------------------------------------------------------
+st.subheader("3. Movie brief: names, tone, who talks how")
+st.caption("Built once from TMDB + the whole script. Fix any Sinhala name spellings here before translating.")
+brief = json.loads(brief_path.read_text(encoding="utf-8")) if brief_path.exists() else None
+tmdb_id = (brief or {}).get("tmdb") and f"{brief['tmdb']['type']}:{brief['tmdb']['tmdb_id']}"
+if brief and override and tmdb_id != override:
+    st.warning("This brief was made for a different TMDB match. Rebuild it to use the new one.")
+
+c1, c2 = st.columns(2)
+if c1.button("Rebuild brief" if brief else "Build brief", use_container_width=True):
+    brief_path.unlink(missing_ok=True)
+    with st.spinner("Asking Gemini to read the script..."):
+        try:
+            brief = get_translator(model).load_brief(in_path, brief_path, subs, override)
+        except Exception as e:
+            st.error(f"Brief failed: {e}")
+    st.rerun()
+
+if brief:
+    with st.form("brief"):
+        setting = st.text_area("Setting", brief.get("setting", ""), height=80)
+        tone = st.text_input("Tone", brief.get("tone", ""))
+        st.write("Names (English → Sinhala spelling)")
+        names = st.data_editor(pd.DataFrame(brief.get("names") or [], columns=["en", "si"]),
+                               num_rows="dynamic", use_container_width=True, key=f"names-{name}")
+        st.write("How characters address each other")
+        rels = st.data_editor(pd.DataFrame(brief.get("relationships") or [], columns=["between", "address"]),
+                              num_rows="dynamic", use_container_width=True, key=f"rels-{name}")
+        st.write("Fixed terms")
+        terms = st.data_editor(pd.DataFrame(brief.get("terms") or [], columns=["en", "si"]),
+                               num_rows="dynamic", use_container_width=True, key=f"terms-{name}")
+        if st.form_submit_button("Save brief"):
+            def rows(df):
+                return [r for r in df.fillna("").to_dict("records") if any(str(v).strip() for v in r.values())]
+            brief.update(setting=setting, tone=tone, names=rows(names), relationships=rows(rels), terms=rows(terms))
+            brief_path.write_text(json.dumps(brief, ensure_ascii=False, indent=2), encoding="utf-8")
+            st.success("Saved.")
+    download(brief_path, "Download brief JSON", key="brief-dl")
+else:
+    st.caption("No brief yet. Build one here, or it is built automatically when you translate.")
+
+# ---- 4. translate --------------------------------------------------------------
+st.subheader("4. Translate")
+if out_path.exists():
+    st.success(f"Done: {out_path.name}")
+    download(out_path, "Download Sinhala .srt", key="main-dl")
+    with st.expander("Preview"):
+        st.dataframe(pd.DataFrame([{"#": s.index, "EN": e.text, "SI": s.text}
+                                   for s, e in zip(load_clean_srt(out_path), subs)]),
+                     use_container_width=True, hide_index=True, height=400, column_config=WIDE)
+    if st.button("Translate again"):
+        out_path.unlink()
+        st.rerun()
+    st.stop()
+
+resume = partial_path.exists()
+if st.button("Resume translation" if resume else "Start translation", type="primary", use_container_width=True):
+    tr = get_translator(model)
+    tr.batch_size = batch_size
+    bar = st.progress(0.0, text="Starting... (building the brief first if needed)")
+    table = st.empty()
+    recent: list[dict] = []
+
+    def on_progress(done_n, total, pairs):
+        bar.progress(done_n / total, text=f"{done_n} / {total} lines")
+        recent[:0] = [{"EN": en, "SI": si} for en, si in reversed(pairs)]
+        table.dataframe(pd.DataFrame(recent[:200]), use_container_width=True, hide_index=True, height=420,
+                        column_config=WIDE)
+
+    try:
+        tr.translate_file(in_path, out_path, tmdb_override=override, on_progress=on_progress)
+        st.rerun()
+    except Exception as e:
+        st.error(f"Stopped: {e}. Finished batches are saved; press Resume to continue.")
+elif resume:
+    st.caption("A previous run was interrupted. Resume continues from the saved lines.")

@@ -22,6 +22,9 @@ def cmd_translate(args) -> int:
     from src.translator import Translator
     src = Path(args.input)
     files = sorted(src.glob("*.srt")) if src.is_dir() else [src]
+    if args.tmdb and len(files) > 1:
+        print("--tmdb only makes sense with a single input file", file=sys.stderr)
+        return 1
     if not files or not files[0].exists():
         print(f"No .srt files found at {src}", file=sys.stderr)
         return 1
@@ -34,7 +37,7 @@ def cmd_translate(args) -> int:
             print(f"Skip {f.name}: {out} exists (use --overwrite)")
             continue
         try:
-            print(f"Saved {tr.translate_file(f, out)}")
+            print(f"Saved {tr.translate_file(f, out, tmdb_override=args.tmdb, use_brief=not args.no_brief)}")
         except Exception as e:  # keep going with the other files
             logging.exception("Failed %s: %s", f.name, e)
             failures += 1
@@ -57,8 +60,10 @@ def main() -> int:
     t.add_argument("--out", default="output_srt")
     t.add_argument("--dataset", default="data/dataset.jsonl")
     t.add_argument("--model", default=None, help="overrides TUNED_MODEL_NAME / GEMINI_MODEL")
-    t.add_argument("--batch-size", type=int, default=30)
+    t.add_argument("--batch-size", type=int, default=50)
     t.add_argument("--overwrite", action="store_true")
+    t.add_argument("--tmdb", default=None, help="force TMDB match, e.g. movie:603 or tv:1396 (single file)")
+    t.add_argument("--no-brief", action="store_true", help="skip TMDB + movie brief pre-pass")
     t.set_defaults(func=cmd_translate)
 
     args = p.parse_args()

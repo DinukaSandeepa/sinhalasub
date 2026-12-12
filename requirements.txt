@@ -1,6 +1,8 @@
 google-genai>=1.20
 pysrt>=1.1.2
 python-dotenv>=1.0
+requests>=2.31
 scikit-learn>=1.4
+streamlit>=1.40
 tqdm>=4.66
 pytest>=8

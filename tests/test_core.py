@@ -75,6 +75,12 @@ def test_translate_file_with_fake_gemini(tmp_path, monkeypatch):
 
     class FakeModels:
         def generate_content(self, model, contents, config):
+            if config.response_schema is tr_mod.Brief:
+                assert "Where are you going?" in contents and "The Movie" in contents
+                return SimpleNamespace(parsed=tr_mod.Brief(
+                    setting="s", tone="casual", names=[tr_mod.Pair(en="John", si="ජෝන්")],
+                    relationships=[tr_mod.Relation(between="John -> Mary", address="ඔයා")], terms=[]))
+            assert "John = ජෝන්" in config.system_instruction
             calls.append(contents)
             items = json.loads(contents.split("Return a JSON array of {id, si}:\n")[1].split("\n")[0])
             # first call skips the last id to exercise the re-ask path
@@ -84,10 +90,59 @@ def test_translate_file_with_fake_gemini(tmp_path, monkeypatch):
             return SimpleNamespace(parsed=lines, text=None)
 
     monkeypatch.setattr(tr_mod.genai, "Client", lambda api_key: SimpleNamespace(models=FakeModels()))
-    t = tr_mod.Translator(api_key="x", dataset_path=tmp_path / "none.jsonl", batch_size=2)
+    tmdb = SimpleNamespace(lookup=lambda stem, override: {"title": "The Movie", "year": "2020", "genres": ["Drama"]})
+    t = tr_mod.Translator(api_key="x", dataset_path=tmp_path / "none.jsonl", batch_size=2, tmdb=tmdb)
     out = t.translate_file(src, tmp_path / "out.si.srt")
+    assert json.loads((tmp_path / "out.si.brief.json").read_text())["names"][0]["si"] == "ජෝන්"
 
     subs = load_clean_srt(out)
     assert len(subs) == 4  # [door slams] cue dropped
     assert [s.text for s in subs] == [f"සිංහල {i}\nදෙවන" for i in range(1, 5)]
     assert "CONTEXT (previous lines" in calls[-1]
+
+
+def test_parse_ass():
+    from src.utils import parse_ass
+    ass = ("[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+           "Dialogue: 0,0:00:02.50,0:00:04.00,Default,,0,0,0,,{\\i1}Hi, you\\Nthere\n")
+    subs = parse_ass(ass)
+    assert len(subs) == 1 and subs[0].start.ordinal == 2500 and subs[0].end.ordinal == 4000
+    assert clean_text(subs[0].text) == "Hi, you\nthere"
+
+
+def test_guess_media_and_tmdb(monkeypatch):
+    from src.movie_context import TMDB, clean_characters
+    from src.utils import guess_media
+    assert guess_media("Breaking.Bad.S02E05.720p.HDTV") == {"title": "breaking bad", "year": None, "season": 2, "episode": 5}
+    assert guess_media("Captain_America_The_First_Avenger2011BRRip")["year"] == "2011"
+    assert clean_characters(["Tony Stark / Iron Man", "Himself", "JARVIS (voice)", "Thug #2"]) == ["Tony Stark", "Iron Man", "JARVIS"]
+
+    def fake_get(self, path, **params):
+        if path == "/search/movie":
+            return {"results": [{"id": 1}]} if params.get("year") == "2008" else {"results": []}
+        assert path == "/movie/1" and params["append_to_response"] == "credits"
+        return {"title": "The Dark Knight", "release_date": "2008-07-16", "genres": [{"name": "Action"}],
+                "overview": "Batman...", "original_language": "en",
+                "credits": {"cast": [{"character": "Bruce Wayne / Batman"}, {"character": "Joker"}]}}
+
+    monkeypatch.setattr(TMDB, "_get", fake_get)
+    info = TMDB("k").lookup("The.Dark.Knight.2008.720p.BluRay")
+    assert info["year"] == "2008" and info["characters"] == ["Bruce Wayne", "Batman", "Joker"]
+    assert TMDB("").lookup("x") is None  # no key: disabled
+
+
+def test_foreign_script_and_credits():
+    from src.utils import foreign_script, validate_translations
+    assert not foreign_script("හයි, වෝල්ට්. WiFi ok")
+    assert foreign_script("දැන්ම ප්리즈")          # Korean
+    assert foreign_script("ఉපසිරැසි")              # Telugu
+    assert validate_translations([1, 2], {1: "හරි", 2: "කොළේ කོළේ"}) == [2]  # Tibetan vowel sign
+    assert clean_text("Subtitles by sub.Trader\nsubscene.com") == ""
+    assert clean_text("Morning, Mr. Thrombey.") == "Morning, Mr. Thrombey."
+
+
+def test_broken_sinhala():
+    from src.utils import broken_sinhala, validate_translations
+    assert broken_sinhala("පරණ යාළුවා, බයි!ෝ") and broken_sinhala("එ්ක")  # vowel sign after independent vowel
+    assert not any(map(broken_sinhala, ["ප්‍රශ්නේ", "ශ්‍රී ලංකාව", "ක්‍ෂේත්‍රය", "ත්‍රොම්බි", "මොකක්ද?"]))
+    assert validate_translations([1], {1: "ෙඔව්"}) == [1]

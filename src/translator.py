@@ -1,7 +1,9 @@
-"""Gemini SRT translation pipeline: batching, context overlap, RAG few-shot, JSON schema output."""
+"""Gemini SRT translation pipeline: movie brief (TMDB + script analysis), batching, context overlap,
+RAG few-shot examples and JSON schema output."""
 import json
 import logging
 import os
+import re
 import time
 from pathlib import Path
 
@@ -10,23 +12,42 @@ from google.genai import errors, types
 from pydantic import BaseModel
 from tqdm import tqdm
 
+from .movie_context import TMDB
 from .rag_retriever import Retriever
-from .utils import load_clean_srt, validate_translations
+from .utils import foreign_script, load_clean_srt, validate_translations
 
 log = logging.getLogger(__name__)
 
-DEFAULT_MODEL = "gemini-2.5-flash"
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
 
 SYSTEM_PROMPT = """You translate English movie subtitles into natural, casual, spoken Sri Lankan Sinhala (කටවහර / කතා කරන භාෂාව), the way people actually talk in Sri Lanka.
 
-Rules:
-- Spoken Sinhala, NOT formal written Sinhala (ලිඛිත). Use forms like "මොකද කරන්නේ?", "යමු", "එපා", "හරි", "මචං", "අනේ", not "කරනු ලැබේ", "යන්නෙමු".
-- Match tone and register: friends talk casually (උඹ/මචං/බං), respectful speech uses ඔයා/ඔබ/සර් where fitting. Keep it consistent per character.
-- Translate meaning, not words. Adapt idioms, jokes and slang to natural Sri Lankan equivalents.
-- Keep names, brands and places as-is or in common Sinhala transliteration. Keep common English loanwords Sri Lankans use (phone, car, office, okay, sorry, boss).
-- Keep it short and readable as a subtitle: at most 2 lines, about 42 characters per line. Use "\\n" to break lines. Keep a leading "- " for dialogue lines between two speakers.
+Rules (measured from ~1,000 released Sri Lankan Sinhala subtitles; see docs/STYLE_STUDY.md):
+- Spoken Sinhala only: නෑ / නැහැ, තියෙනවා, ඉන්නවා, පුළුවන්, බෑ, ඕනේ. Never written forms (නැත, ඇත, වේ, නොවේ, කරමි, වූයේ, යුතුය, කුමක්, කරනු ලැබේ).
+- "You": default ඔයා (by far the most common). උඹ only between close friends joking roughly, gangsters, or a hostile confrontation; never from a younger person to an elder or a junior to a boss (use ඔයා / සර් there). තමුසෙ / තෝ only in open anger or insult. ඔබ only for very formal speech (officials, announcements, prayers) and period/royal settings.
+- "I": මම. "He/she": එයා, not ඔහු / ඇය (rude: ඌ / එකා).
+- Match the register of the English, don't raise it: neutral English -> neutral spoken Sinhala. Rough imperatives (වරෙන්, පලයන්, ඉඳපන්, කියපන්) and slang (සෙට් එක, මචං) ONLY when the English itself is rough/slangy or the brief says that speaker talks that way. Soldiers, police, doctors and officials at work speak plainly.
+- Match swearing intensity, never add it: "Oh, shit" -> අපොයි / අයියෝ; "Damn it" -> මොන මගුලක්ද / ජරාව; strong "fuck" -> රෙද්ද / මගුල. Don't translate obscenities literally.
+- Translate meaning, not words. Adapt idioms and jokes to natural Sri Lankan equivalents (I'm broke -> අතේ සතේ නෑ).
+- Names of people, places, teams and brands: transliterate by sound, never translate their meaning ("Hope" the person is හෝප්, not බලාපොරොත්තුව). Ranks and titles stay titles: General -> ජෙනරාල්, Captain -> කපිතාන්, Doctor -> ඩොක්ටර්; සර් only where the English says "sir". When a MOVIE BRIEF is given, use its name spellings and address forms exactly.
+- English words Sri Lankans use are written in Sinhala letters (ෆෝන් එක, කාර් එක, ඕකේ, සොරි); Latin letters only for codes and acronyms (FBI, 47-B).
+- Short and readable: real subtitles average ~23 characters per line and the same total length as the English; most cues are one line, never more than 2 (break with "\\n"). Keep a leading "- " for dialogue lines between two speakers.
+- Correct spelling (හොඳයි, ස්තුතියි, සමාවෙන්න); every vowel sign follows a consonant.
 - Translate every id exactly once. Never merge, split, skip or reorder ids. Do not add notes.
+- Each id is shown on screen at its own time. "continues": true means the English sentence goes on in the next id: translate only this id's own words in it (split the Sinhala sentence at a natural point, e.g. end with "...කලින්," / "...නිසා,") and never move words between ids.
 - Lines marked CONTEXT are for understanding only: do not output them."""
+
+
+BRIEF_PROMPT = """You prepare a translation brief for translating this movie/show's English subtitles into casual spoken Sri Lankan Sinhala.
+Use the TMDB info (if any) and the full dialogue below.
+
+Return:
+- setting: 1-2 sentences: era, place, who the main characters are, what happens (English).
+- tone: how characters should sound in Sinhala given genre and era (e.g. "street slang between gang members", "gentle and simple for kids", "period drama, slightly formal").
+- names: EVERY person, nickname, pet, place, team, organisation and brand name spoken in the dialogue, plus main TMDB characters. si = Sinhala transliteration by sound (never by meaning). One entry per spelling used in dialogue.
+- relationships: for the main recurring pairs, how A addresses B and which Sinhala register to use, e.g. {"between": "Walter -> Jesse", "address": "උඹ, rough mentor tone"}. Default is ඔයා. Use උඹ/බං/මචං only for close rough friends, gangsters or hostility, ඔබ or ඔයා + සර්/මැඩම් for formal, තෝ/තමුසේ for open hostility.
+  What released Sri Lankan subtitles do by genre: Animation/Family almost never use උඹ (keep it gentle); Crime/Thriller/Romance use උඹ only among close friends or enemies; History/War and period films are more formal (ඔබ for royalty and officers, ඔහු/ඇය acceptable); Indian films (Hindi/Tamil/Telugu/Malayalam) use සර් / මැඩම් a lot and මචං / බං between friends.
+- terms: recurring special words that need one fixed translation (ranks, made-up tech, slang), en -> si."""
 
 
 class Line(BaseModel):
@@ -34,11 +55,29 @@ class Line(BaseModel):
     si: str
 
 
+class Pair(BaseModel):
+    en: str
+    si: str
+
+
+class Relation(BaseModel):
+    between: str
+    address: str
+
+
+class Brief(BaseModel):
+    setting: str
+    tone: str
+    names: list[Pair]
+    relationships: list[Relation]
+    terms: list[Pair]
+
+
 class Translator:
     def __init__(self, api_key: str | None = None, model: str | None = None,
-                 dataset_path: Path = Path("data/dataset.jsonl"), batch_size: int = 30,
+                 dataset_path: Path = Path("data/dataset.jsonl"), batch_size: int = 50,
                  context_before: int = 5, context_after: int = 3, temperature: float = 0.4,
-                 max_retries: int = 4):
+                 max_retries: int = 8, tmdb: TMDB | None = None):
         api_key = api_key or os.getenv("GEMINI_API_KEY")
         if not api_key:
             raise RuntimeError("GEMINI_API_KEY is not set (see .env.example)")
@@ -50,13 +89,18 @@ class Translator:
         self.context_after = context_after
         self.temperature = temperature
         self.max_retries = max_retries
+        # free tier allows ~15 requests/min; stay under it unless GEMINI_RPM says otherwise
+        self.min_interval = 60 / float(os.getenv("GEMINI_RPM", "10"))
+        self._last_call = 0.0
+        self.tmdb = tmdb or TMDB()
+        self.system = SYSTEM_PROMPT
         log.info("Model: %s | RAG examples: %d", self.model, len(self.retriever))
 
     # ---- prompt -----------------------------------------------------------------
     def _build_prompt(self, batch: list[tuple[int, str]], before: list[tuple[str, str]],
-                      after: list[str]) -> str:
+                      after: list[str], examples: bool = True) -> str:
         parts = []
-        examples = self.retriever.search([t for _, t in batch])
+        examples = self.retriever.search([t for _, t in batch]) if examples else []
         if examples:
             parts.append("Reference translations from real Sri Lankan subtitles (follow this style):")
             parts += [f"EN: {e['text_input']}\nSI: {e['output']}" for e in examples]
@@ -64,69 +108,154 @@ class Translator:
             parts.append("\nCONTEXT (previous lines, already translated):")
             parts += [f"EN: {en}\nSI: {si}" for en, si in before]
         parts.append("\nTRANSLATE these lines. Return a JSON array of {id, si}:")
-        parts.append(json.dumps([{"id": i, "en": t} for i, t in batch], ensure_ascii=False))
+        # mark sentences that run on into the next cue: Sinhala verb-final order tempts the model to swap them
+        parts.append(json.dumps([{"id": i, "en": t, **({"continues": True} if _runs_on(t) else {})}
+                                 for i, t in batch], ensure_ascii=False))
         if after:
             parts.append("\nCONTEXT (next lines, do not translate):")
             parts += [f"EN: {t}" for t in after]
         return "\n".join(parts)
 
     # ---- API call -----------------------------------------------------------------
-    def _call(self, prompt: str) -> dict[int, str]:
+    def _generate(self, prompt: str, schema, system: str, model: str | None = None,
+                  temperature: float | None = None):
+        """One structured Gemini call with retries; returns the parsed object or None."""
         config = types.GenerateContentConfig(
-            system_instruction=SYSTEM_PROMPT,
-            temperature=self.temperature,
+            system_instruction=system,
+            temperature=self.temperature if temperature is None else temperature,
             response_mime_type="application/json",
-            response_schema=list[Line],
+            response_schema=schema,
         )
         for attempt in range(self.max_retries + 1):
+            time.sleep(max(0.0, self._last_call + self.min_interval - time.monotonic()))
+            self._last_call = time.monotonic()
             try:
-                resp = self.client.models.generate_content(model=self.model, contents=prompt, config=config)
-                lines = resp.parsed
-                if lines is None:  # schema parse failed; fall back to raw JSON
-                    lines = [Line(**x) for x in json.loads(resp.text or "[]")]
-                return {ln.id: ln.si.replace("\\n", "\n").strip() for ln in lines}
+                resp = self.client.models.generate_content(model=model or self.model, contents=prompt,
+                                                           config=config)
+                if resp.parsed is not None:
+                    return resp.parsed
+                raw = json.loads(resp.text or "null")  # schema parse failed; validate raw JSON
+                if schema is Brief:
+                    return Brief(**raw)
+                return [Line(**x) for x in raw]
             except errors.APIError as e:
                 retryable = e.code in (429, 500, 502, 503, 504)
+                if e.code == 429 and "PerDay" in str(e):
+                    raise RuntimeError("Gemini daily request quota used up; rerun tomorrow "
+                                       "(finished batches are kept) or enable billing") from e
                 if not retryable or attempt == self.max_retries:
                     raise
-                wait = min(60, 2 ** attempt * 5)
+                hint = re.search(r"retryDelay['\"]?:\s*['\"](\d+)", str(e))  # server-suggested wait
+                wait = int(hint.group(1)) + 1 if hint else min(120, 2 ** attempt * 10)
                 log.warning("API error %s, retry in %ss", e.code, wait)
                 time.sleep(wait)
-            except (ValueError, json.JSONDecodeError) as e:
+            except (ValueError, TypeError, json.JSONDecodeError) as e:
                 if attempt == self.max_retries:
                     log.error("Unparseable response: %s", e)
-                    return {}
+                    return None
                 log.warning("Bad JSON response, retrying")
-        return {}
+            except Exception as e:
+                # dropped connections / timeouts from the SDK's HTTP layer (httpx, httpcore, sockets)
+                transient = isinstance(e, (ConnectionError, TimeoutError)) or \
+                    type(e).__module__.split(".")[0] in ("httpx", "httpx2", "httpcore", "requests")
+                if not transient or attempt == self.max_retries:
+                    raise
+                wait = min(120, 2 ** attempt * 10)
+                log.warning("Network error (%s), retry in %ss", type(e).__name__, wait)
+                time.sleep(wait)
+        return None
+
+    def _call(self, prompt: str, temperature: float | None = None) -> dict[int, str]:
+        lines = self._generate(prompt, list[Line], self.system, temperature=temperature) or []
+        return {ln.id: ln.si.replace("\\n", "\n").strip() for ln in lines}
+
+    # ---- movie brief --------------------------------------------------------------
+    def _make_brief(self, subs, info: dict | None) -> dict | None:
+        script = "\n".join(s.text.replace("\n", " ") for s in subs)[:150_000]  # ~40k tokens max
+        prompt = (f"TMDB INFO:\n{json.dumps(info, ensure_ascii=False, indent=1) if info else 'not available'}"
+                  f"\n\nFULL ENGLISH DIALOGUE:\n{script}")
+        # tuned models only know line translation, so analysis uses the base model
+        model = self.model if not self.model.startswith("tunedModels/") else \
+            os.getenv("GEMINI_MODEL") or DEFAULT_MODEL
+        brief = self._generate(prompt, Brief, BRIEF_PROMPT, model=model)
+        if not brief:
+            return None
+        b = brief.model_dump()
+        # drop entries where the model mixed in another script, so they can't spread into every batch
+        for key, field in (("names", "si"), ("terms", "si"), ("relationships", "address")):
+            bad = [x for x in b[key] if foreign_script(x[field])]
+            if bad:
+                log.warning("Brief: dropped %d %s with non-Sinhala script: %s", len(bad), key, bad)
+                b[key] = [x for x in b[key] if x not in bad]
+        return {"tmdb": info, **b}
+
+    def load_brief(self, in_path: Path, brief_path: Path, subs, tmdb_override: str | None) -> dict | None:
+        """Reuse an existing (possibly hand-edited) brief, else build one and save it."""
+        if brief_path.exists():
+            log.info("Using existing brief %s", brief_path)
+            return json.loads(brief_path.read_text(encoding="utf-8"))
+        info = self.tmdb.lookup(in_path.stem, tmdb_override)
+        if info:
+            log.info("TMDB: %s (%s) %s", info["title"], info["year"], ", ".join(info["genres"]))
+        brief = self._make_brief(subs, info)
+        if brief:
+            brief_path.parent.mkdir(parents=True, exist_ok=True)
+            brief_path.write_text(json.dumps(brief, ensure_ascii=False, indent=2), encoding="utf-8")
+            log.info("Brief: %d names, %d relationships -> %s", len(brief["names"]),
+                     len(brief["relationships"]), brief_path)
+        return brief
 
     def _translate_batch(self, batch, before, after) -> dict[int, str]:
         ids = [i for i, _ in batch]
         result = {i: s for i, s in self._call(self._build_prompt(batch, before, after)).items() if i in ids}
-        # re-ask only for ids the model skipped or left untranslated
-        for _ in range(2):
+        # re-ask only for bad ids, showing the model its mistake; temperature 0 makes a repeat less likely
+        for _ in range(3):
             missing = validate_translations(ids, result)
             if not missing:
                 break
             log.warning("Re-translating %d missing/invalid lines", len(missing))
             sub = [(i, t) for i, t in batch if i in missing]
-            result.update({i: s for i, s in self._call(self._build_prompt(sub, before, after)).items()
-                           if i in missing})
+            # long example-heavy prompts make flash-lite drift into other Indic scripts; retry without them
+            prompt = self._build_prompt(sub, before, after, examples=False)
+            bad = [f"id {i}: {result[i]}" for i in missing if result.get(i)]
+            if bad:
+                prompt += ("\n\nYOUR PREVIOUS ANSWER WAS REJECTED: it mixed in letters from other scripts "
+                           "(Tamil, Kannada, Malayalam, Telugu, Korean, ...). Write ONLY Sinhala letters "
+                           "(plus English for brand names). Rejected:\n" + "\n".join(bad))
+            result.update({i: s for i, s in self._call(prompt, temperature=0).items() if i in missing})
         return result
 
     # ---- public -------------------------------------------------------------------
-    def translate_file(self, in_path: Path, out_path: Path) -> Path:
+    def translate_file(self, in_path: Path, out_path: Path, tmdb_override: str | None = None,
+                       use_brief: bool = True, on_progress=None) -> Path:
+        """on_progress(done, total, [(en, si), ...]) is called after every batch (for UIs)."""
         subs = load_clean_srt(in_path)
         if not subs:
             raise ValueError(f"No dialogue found in {in_path}")
+        brief = self.load_brief(in_path, out_path.with_suffix(".brief.json"), subs, tmdb_override) \
+            if use_brief else None
+        self.system = SYSTEM_PROMPT + ("\n\n" + render_brief(brief) if brief else "")
         lines = [(s.index, s.text) for s in subs]
+        # progress file lets an interrupted run (quota, network) resume without re-paying for done batches
+        partial = out_path.with_suffix(".partial.json")
         translated: dict[int, str] = {}
+        if partial.exists():
+            translated = {int(k): v for k, v in json.loads(partial.read_text(encoding="utf-8")).items()}
+            log.info("Resuming: %d lines already translated", len(translated))
 
         for start in tqdm(range(0, len(lines), self.batch_size), desc=in_path.name, unit="batch"):
-            batch = lines[start:start + self.batch_size]
+            todo = set(validate_translations([i for i, _ in lines[start:start + self.batch_size]], translated))
+            if not todo:
+                continue  # done in an earlier run
+            batch = [(i, t) for i, t in lines[start:start + self.batch_size] if i in todo]
             before = [(t, translated[i]) for i, t in lines[max(0, start - self.context_before):start]
                       if i in translated]
             after = [t for _, t in lines[start + self.batch_size:start + self.batch_size + self.context_after]]
-            translated.update(self._translate_batch(batch, before, after))
+            new = self._translate_batch(batch, before, after)
+            translated.update(new)
+            partial.write_text(json.dumps(translated, ensure_ascii=False), encoding="utf-8")
+            if on_progress:
+                on_progress(len(translated), len(lines), [(t, new[i]) for i, t in batch if i in new])
 
         failed = validate_translations([i for i, _ in lines], translated)
         if failed:
@@ -137,4 +266,35 @@ class Translator:
 
         out_path.parent.mkdir(parents=True, exist_ok=True)
         subs.save(str(out_path), encoding="utf-8")
+        partial.unlink(missing_ok=True)
         return out_path
+
+
+def render_brief(b: dict) -> str:
+    info = b.get("tmdb") or {}
+    head = " | ".join(x for x in [
+        f"{info.get('title')} ({info.get('year')})" if info.get("title") else "",
+        info.get("type", ""), ", ".join(info.get("genres", [])),
+        f"original language: {info['original_language']}" if info.get("original_language") else "",
+        info.get("episode", "")] if x)
+    parts = ["MOVIE BRIEF"]
+    if head:
+        parts.append(head)
+    for key in ("overview", "episode_overview"):
+        if info.get(key):
+            parts.append(f"Plot: {info[key]}")
+    parts += [f"Setting: {b.get('setting', '')}", f"Tone: {b.get('tone', '')}"]
+    if b.get("names"):
+        parts.append("Names (use these Sinhala spellings, never translate them): "
+                     + "; ".join(f"{n['en']} = {n['si']}" for n in b["names"]))
+    if b.get("relationships"):
+        parts.append("How characters address each other:\n"
+                     + "\n".join(f"- {r['between']}: {r['address']}" for r in b["relationships"]))
+    if b.get("terms"):
+        parts.append("Fixed terms: " + "; ".join(f"{t['en']} = {t['si']}" for t in b["terms"]))
+    return "\n".join(parts)
+
+
+def _runs_on(text: str) -> bool:
+    """True if a cue's sentence continues in the next cue (no closing punctuation)."""
+    return not text.rstrip().rstrip('"\'”’)]').endswith((".", "?", "!", "…", "♪", ":"))
