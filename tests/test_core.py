@@ -329,3 +329,24 @@ def test_tone_down_emphatic_nam_and_rough_commands():
     assert _tone_down("Close it.", "ඒක වහපන්.") == "ඒක වහන්න."
     assert _tone_down("Shut up and open it!", "කට වහලා ඇරපන්!") == "කට වහලා ඇරපන්!"  # rough English
     assert _tone_down("You, wait here.", "උඹ මෙතන ඉඳපන්.") == "උඹ මෙතන ඉඳපන්."  # deliberately rough line
+
+
+def test_review_runs_on_review_model_and_quota_loss_does_not_stop_run(monkeypatch):
+    from google.genai import errors
+    used = []
+
+    class FakeModels:
+        def generate_content(self, model, contents, config):
+            used.append(model)
+            if "REVIEW the draft" in contents:
+                raise errors.ClientError(429, {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED",
+                                                         "message": "GenerateRequestsPerDayPerProjectPerModel"}})
+            items = json.loads(contents.split("Return a JSON array of {id, si}:\n")[1].split("\n")[0])
+            return SimpleNamespace(parsed=[tr_mod.Line(id=x["id"], si="හරි") for x in items], text=None)
+
+    monkeypatch.setattr(tr_mod.genai, "Client", lambda api_key: SimpleNamespace(models=FakeModels()))
+    t = tr_mod.Translator(api_key="x", model="main-model", dataset_path=tr_mod.Path("/nonexistent"))
+    t.fallback_model = t.review_model = "lite-model"
+    t.min_interval = 0
+    assert t._translate_batch([(1, "Okay.")], [], []) == {1: "හරි"}
+    assert used == ["main-model", "lite-model"] and t.model == "main-model"  # review quota gone, run continues

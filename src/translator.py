@@ -105,6 +105,8 @@ class Translator:
         self._exhausted: set[tuple[int, str]] = set()  # (key index, model) whose daily quota is used up
         self.model = model or os.getenv("TUNED_MODEL_NAME") or os.getenv("GEMINI_MODEL") or DEFAULT_MODEL
         self.fallback_model = os.getenv("GEMINI_FALLBACK_MODEL", FALLBACK_MODEL)
+        # the review pass reviews well on Flash Lite (6-film test), which keeps Flash's small quota for translating
+        self.review_model = os.getenv("GEMINI_REVIEW_MODEL", FALLBACK_MODEL)
         self.retriever = Retriever(dataset_path)
         self.batch_size = batch_size
         self.context_before = context_before
@@ -358,7 +360,15 @@ class Translator:
         prompt = "\n".join(self._mistakes(batch)) + "\n" + \
             (f"CONTEXT (previous lines):\n{ctx}\n" if ctx else "") + REVIEW_PROMPT + "\n" + \
             json.dumps(items, ensure_ascii=False)
-        fixes = {i: s for i, s in self._call(prompt, temperature=0.2).items()
+        saved = self.client, self.model  # running out of review quota must not switch or stop the translation
+        try:
+            out = self._call(prompt, temperature=0.2, model=self.review_model or None)
+        except RuntimeError as e:
+            log.warning("Review skipped: %s", e)
+            out = {}
+        finally:
+            self.client, self.model = saved
+        fixes = {i: s for i, s in out.items()
                  if i in result and s != result[i] and not validate_translations([i], {i: s})
                  and _dashes(s) == _dashes(result[i])}  # a dash marks a speaker change; the review must not move them
         # a fix must not create a new timing spill
