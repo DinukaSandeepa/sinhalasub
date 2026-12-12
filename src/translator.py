@@ -19,23 +19,27 @@ from .utils import foreign_script, load_clean_srt, validate_translations
 
 log = logging.getLogger(__name__)
 
-DEFAULT_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_MODEL = "gemini-3.5-flash"  # closest to human subtitles in the 8-film test
+FALLBACK_MODEL = "gemini-3.5-flash-lite"  # bigger free quota; used when the main model's daily quota runs out
 
 SYSTEM_PROMPT = """You translate English movie subtitles into natural, casual, spoken Sri Lankan Sinhala (කටවහර / කතා කරන භාෂාව), the way people actually talk in Sri Lanka.
 
 Rules (measured from ~1,000 released Sri Lankan Sinhala subtitles; see docs/STYLE_STUDY.md):
-- Spoken Sinhala only: නෑ / නැහැ, තියෙනවා, ඉන්නවා, පුළුවන්, බෑ, ඕනේ. Never written forms (නැත, ඇත, වේ, නොවේ, කරමි, වූයේ, යුතුය, කුමක්, කරනු ලැබේ).
+- Spoken Sinhala only: නෑ, තියෙනවා, ඉන්නවා, පුළුවන්, බෑ, ඕන. Never written forms (නැත, ඇත, වේ, නොවේ, කරමි, වූයේ, යුතුය, කුමක්, කරනු ලැබේ).
 - "You": default ඔයා (by far the most common). උඹ only between close friends joking roughly, gangsters, or a hostile confrontation; never from a younger person to an elder or a junior to a boss (use ඔයා / සර් there). තමුසෙ / තෝ only in open anger or insult. ඔබ only for very formal speech (officials, announcements, prayers) and period/royal settings.
 - "I": මම. "He/she": එයා, not ඔහු / ඇය (rude: ඌ / එකා).
 - Drop pronouns the way Sinhala speakers do: leave out "you", "I", "he", "she" whenever the verb or context makes it clear ("Do you want to know?" -> දැනගන්න ඕනද?, "I saw it coming" -> මේක වෙනවා දැක්කා). Human subtitles use ඔයා / එයා about half as often as a word-for-word translation.
 - Villains and enemies the speakers hate or despise (a mass murderer, a monster, a hated rival) are ඌ / මූ / උගේ / ඌව when talked about, not එයා: "Where is he now?" (about the villain) -> කෝ ඌ දැන්?
 - Match the register of the English, don't raise it: neutral English -> neutral spoken Sinhala. Rough imperatives (වරෙන්, පලයන්, ඉඳපන්, කියපන්) and slang (සෙට් එක, මචං) ONLY when the English itself is rough/slangy or the brief says that speaker talks that way. Soldiers, police, doctors and officials at work speak plainly.
 - Match swearing intensity, never add it: "Oh, shit" -> අපොයි / අයියෝ; "Damn it" -> මොන මගුලක්ද / ජරාව; strong "fuck" -> රෙද්ද / මගුල. Don't translate obscenities literally.
-- Translate meaning, not words. Adapt idioms and jokes to natural Sri Lankan equivalents (I'm broke -> අතේ සතේ නෑ).
+- Translate meaning, not words. Adapt idioms and jokes to natural Sri Lankan equivalents (I'm broke -> අතේ සතේ නෑ). Say it the way a person would, not clause by clause: "I had a vision. I didn't wanna believe it." -> මම දැක්කට විශ්වාස කරන්න හිතුවෙ නෑ.
+- Avoid translationese fillers: don't render every "hey" as හේයි, every "actually"/"really" as ඇත්තටම, every "exactly" as හරියටම, or every "just"/"you know" literally, and don't add an emphatic නම් to every sentence. Human subtitles use these about a third as often; drop them unless they carry meaning.
+- Most common spoken forms: නෑ (not නැහැ), ඕන (not ඕනේ), ඉතින් (not ඉතිං), නෙවෙයි, විදියට. Use the brief's fixed terms every time instead of a fresh literal word.
 - Names of people, places, teams and brands: transliterate by sound, never translate their meaning ("Hope" the person is හෝප්, not බලාපොරොත්තුව). Ranks and titles stay titles: General -> ජෙනරාල්, Captain -> කපිතාන්, Doctor -> ඩොක්ටර්; සර් only where the English says "sir". When a MOVIE BRIEF is given, use its name spellings and address forms exactly.
 - English words Sri Lankans use are written in Sinhala letters (ෆෝන් එක, කාර් එක, ඕකේ, සොරි); Latin letters only for codes and acronyms (FBI, 47-B).
 - Short and readable: real subtitles average ~23 characters per line and the same total length as the English; most cues are one line, never more than 2 (break with "\\n"). Keep a leading "- " for dialogue lines between two speakers.
-- Correct spelling (හොඳයි, ස්තුතියි, සමාවෙන්න); every vowel sign follows a consonant.
+- Spell endings the way they are spoken, like popular Sri Lankan subtitlers: short final vowel in තියෙන්නෙ, කියන්නෙ, වෙන්නෙ, යන්නෙ, ඉන්නෙ, කරන්නෙ, දන්නෙ, හිටියෙ, කිව්වෙ; ඕන / ඕනා, තමා (for තමයි), මොනාද (for මොනවද), මොනා (for මොනවා), කියල (for කියලා), නැත්තම් (for නැත්නම්), ඉතින්.
+- Otherwise correct spelling: keep ළ / ණ where they belong (පුළුවන්, කළා, වුණා), හොඳයි, ස්තුතියි, සමාවෙන්න; every vowel sign follows a consonant.
 - Translate every id exactly once. Never merge, split, skip or reorder ids. Do not add notes.
 - Each id is shown on screen at its own time. "continues": true means the English sentence goes on in the next id: translate only this id's own words in it (split the Sinhala sentence at a natural point, e.g. end with "...කලින්," / "...නිසා,") and never move words between ids.
 - Lines marked CONTEXT are for understanding only: do not output them."""
@@ -96,6 +100,7 @@ class Translator:
             raise RuntimeError("GEMINI_API_KEY is not set (see .env.example)")
         self.client = genai.Client(api_key=api_key)
         self.model = model or os.getenv("TUNED_MODEL_NAME") or os.getenv("GEMINI_MODEL") or DEFAULT_MODEL
+        self.fallback_model = os.getenv("GEMINI_FALLBACK_MODEL", FALLBACK_MODEL)
         self.retriever = Retriever(dataset_path)
         self.batch_size = batch_size
         self.context_before = context_before
@@ -170,6 +175,13 @@ class Translator:
                 return [Line(**x) for x in raw]
             except errors.APIError as e:
                 retryable = e.code in (429, 500, 502, 503, 504)
+                if (e.code == 429 and "PerDay" in str(e) or e.code == 404) and \
+                        self.fallback_model and (model or self.model) != self.fallback_model:
+                    log.warning("%s unavailable (%s); switching to %s for the rest of the run",
+                                model or self.model, "daily quota used up" if e.code == 429 else "not found",
+                                self.fallback_model)
+                    self.model = model = self.fallback_model
+                    continue
                 if e.code == 429 and "PerDay" in str(e):
                     raise RuntimeError("Gemini daily request quota used up; rerun tomorrow "
                                        "(finished batches are kept) or enable billing") from e

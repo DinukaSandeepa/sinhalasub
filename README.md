@@ -54,7 +54,7 @@ How it works:
 - **Review pass** (default on, `--no-review` / UI checkbox to skip): a second Gemini request per batch re-reads English + draft and returns only corrected lines: wrong word sense, wrong pronoun, lost meaning, too-rough `-පන්`/උඹ forms, words moved across split sentences. Fixes that fail the checks or move dialogue dashes are dropped. Doubles requests (a feature film ≈ 55 instead of ≈ 27); on the Gallerist opening it fixed about 8 real errors in 150 lines.
 - Requests are throttled to `GEMINI_RPM` (default 10/min, under the free-tier limit). 429/5xx errors are retried with backoff (server-suggested delay when given). Progress is saved to `<name>.si.partial.json` after every batch, so a run stopped by the daily quota resumes where it left off.
 
-Model choice: `--model` > `TUNED_MODEL_NAME` > `GEMINI_MODEL` > `gemini-3.5-flash-lite` (best free-tier quota: 15 req/min, 500/day).
+Model choice: `--model` > `TUNED_MODEL_NAME` > `GEMINI_MODEL` > `gemini-3.5-flash` (closest to human subtitles in the 8-film test). Output uses spoken spelling like popular Sri Lankan subtitlers (තියෙන්නෙ, කියල, ඕනා, තමා, මොනාද; ළ/ණ kept correct). Free-tier `gemini-3.5-flash` allows only about 20 requests a day (a film needs about 55 with the review pass). If that model's daily quota runs out or it isn't available to your key, the run switches to `GEMINI_FALLBACK_MODEL` (default `gemini-3.5-flash-lite`, larger free quota) and carries on.
 
 ## Correction memory (learning from your fixes)
 

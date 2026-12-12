@@ -229,3 +229,21 @@ def test_call_turns_html_br_into_line_break():
     t._generate = lambda *a, **k: [tr_mod.Line(id=1, si="ඒක වැඩ කරයිද<br>මට අදහසක් නෑ"),
                                    tr_mod.Line(id=2, si="හරි<BR />යමු")]
     assert t._call("x") == {1: "ඒක වැඩ කරයිද\nමට අදහසක් නෑ", 2: "හරි\nයමු"}
+
+
+def test_daily_quota_switches_to_fallback_model(monkeypatch):
+    from google.genai import errors
+    used = []
+
+    class FakeModels:
+        def generate_content(self, model, contents, config):
+            used.append(model)
+            if model == "main-model":
+                raise errors.ClientError(429, {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED",
+                                                         "message": "GenerateRequestsPerDayPerProjectPerModel"}})
+            return SimpleNamespace(parsed=[tr_mod.Line(id=1, si="හරි")], text=None)
+
+    monkeypatch.setattr(tr_mod.genai, "Client", lambda api_key: SimpleNamespace(models=FakeModels()))
+    t = tr_mod.Translator(api_key="x", model="main-model", dataset_path=tr_mod.Path("/nonexistent"))
+    t.fallback_model, t.min_interval = "lite-model", 0
+    assert t._call("x") == {1: "හරි"} and used == ["main-model", "lite-model"] and t.model == "lite-model"
