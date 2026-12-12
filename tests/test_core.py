@@ -319,3 +319,13 @@ def test_missing_brief_terms_are_reasked(tmp_path, monkeypatch):
     t.min_interval, t.brief = 0, {"terms": [{"en": "stone", "si": "පාෂාණ"}], "names": []}
     assert t._translate_batch([(1, "Find the stones.")], [], []) == {1: "පාෂාණ ටික හොයන්න."}
     assert "stone = පාෂාණ" in prompts[1]
+
+
+def test_tone_down_emphatic_nam_and_rough_commands():
+    from src.translator import _tone_down
+    assert _tone_down("I was scared.", "මං නම් බය වුණා.") == "මං බය වුණා."
+    assert _tone_down("If you do it...", "ඔයා ඒක කරනවා නම්...") == "ඔයා ඒක කරනවා නම්..."  # conditional kept
+    assert _tone_down("Wait. Open the door.", "ඉඳපන්. දොර ඇරපන්.") == "ඉන්න. දොර අරින්න."
+    assert _tone_down("Close it.", "ඒක වහපන්.") == "ඒක වහන්න."
+    assert _tone_down("Shut up and open it!", "කට වහලා ඇරපන්!") == "කට වහලා ඇරපන්!"  # rough English
+    assert _tone_down("You, wait here.", "උඹ මෙතන ඉඳපන්.") == "උඹ මෙතන ඉඳපන්."  # deliberately rough line

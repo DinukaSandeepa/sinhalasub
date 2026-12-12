@@ -326,8 +326,8 @@ class Translator:
         result.update(self._last_try(batch, before, after, result))
         if self.review:
             result.update(self._review(batch, before, result))
-        names = (self.brief or {}).get("names")
-        return {i: _fix_names(dict(batch)[i], s, names) for i, s in result.items()} if names else result
+        names, en = (self.brief or {}).get("names"), dict(batch)
+        return {i: _tone_down(en[i], _fix_names(en[i], s, names)) for i, s in result.items()}
 
     def _last_try(self, batch, before, after, result: dict[int, str]) -> dict[int, str]:
         """Lines one model keeps getting wrong (e.g. Flash Lite slipping into Tamil letters) get one try on the
@@ -501,6 +501,26 @@ def _fix_names(en: str, si: str, names: list[dict] | None) -> str:
                 return target + w[len(target):]
             return w
         si = re.sub(r"[\u0d80-\u0dff\u200d]+", respell, si)
+    return si
+
+
+# "as for X" emphasis (මම නම්, ඒක නම්): Gemini uses it ~3x as often as human subtitles. The conditional "if"
+# (කරනවා නම්) follows verbs and is left alone.
+_EMPH = re.compile(r"(?<![\u0d80-\u0dff\u200d])(ඒක|මේක|ඕක|අරක|මම|මං|මට|මගේ|අපි|අපිට|ඔයා|ඔයාට|එයා|එයාට|දැන්|මෙතන|එතන|අද|ඒ)"
+                   r"\s+නම්(?![\u0d80-\u0dff\u200d])")
+_PAN = re.compile(r"(?<![\u0d80-\u0dff\u200d])([\u0d80-\u0dff\u200d]+)පන්(?![\u0d80-\u0dff\u200d])")
+_PAN_IRREGULAR = {"ඉඳ": "ඉන්න", "ඇර": "අරින්න", "දී": "දෙන්න", "ඇහැර": "ඇහැරෙන්න", "හිට": "හිටින්න", "වැටි": "වැටෙන්න"}
+_ROUGH_EN = re.compile(r"\b(fuck\w*|shit\w*|damn\w*|hell|bastard|bitch\w*|ass(hole)?|shut up|get out|idiot|moron|"
+                       r"screw|stupid|piss\w*|dick)\b", re.I)
+_ROUGH_SI = re.compile(r"(?<![\u0d80-\u0dff\u200d])(උඹ|උඹට|උඹේ|උඹව|උඹලා|තෝ|තොට|තොගේ|තමුසෙ|තමුසේ)(?![\u0d80-\u0dff\u200d])")
+
+
+def _tone_down(en: str, si: str) -> str:
+    """Drop emphatic 'as for X' නම් after pronouns, and soften rough -පන් commands (ඉඳපන් -> ඉන්න) unless the English is
+    rough or the line is deliberately rough (උඹ / තෝ). 9-film test: Gemini used -පන් 14x and emphatic නම් ~3x vs human."""
+    si = _EMPH.sub(r"\1", si)
+    if not _ROUGH_EN.search(en) and not _ROUGH_SI.search(si):
+        si = _PAN.sub(lambda m: _PAN_IRREGULAR.get(m.group(1), m.group(1) + "න්න"), si)
     return si
 
 
