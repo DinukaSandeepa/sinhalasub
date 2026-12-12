@@ -293,3 +293,29 @@ def test_last_try_on_other_model_for_lines_that_keep_failing(monkeypatch):
     t.fallback_model, t.min_interval = "lite-model", 0
     assert t._translate_batch([(1, "Guns.")], [], []) == {1: "තුවක්කුව"}
     assert used == ["lite-model"] * 4 + ["main-model"] and t.model == "lite-model"
+
+
+def test_fix_names_only_respells_vowel_sign_slips():
+    from src.translator import _fix_names
+    names = [{"en": "Thanos", "si": "තැනොස්"}, {"en": "Tony", "si": "ටෝනි"}, {"en": "Sam", "si": "සෑම්"}]
+    assert _fix_names("To kill Thanos.", "තානොස්ව මරන්න.", names) == "තැනොස්ව මරන්න."  # ending kept
+    assert _fix_names("Tony, Tony!", "ටොනි, ටොනි!", names) == "ටෝනි, ටෝනි!"
+    assert _fix_names("Sam, every one.", "සෑම, හැම එකෙක්ම.", names) == "සෑම, හැම එකෙක්ම."  # 'every', not Sam
+    assert _fix_names("Where is he?", "තානොස් කෝ?", names) == "තානොස් කෝ?"  # name not in the English
+
+
+def test_missing_brief_terms_are_reasked(tmp_path, monkeypatch):
+    prompts = []
+
+    class FakeModels:
+        def generate_content(self, model, contents, config):
+            prompts.append(contents)
+            items = json.loads(contents.split("Return a JSON array of {id, si}:\n")[1].split("\n")[0])
+            si = "පාෂාණ ටික හොයන්න." if "FIXED TERMS" in contents else "ගල් ටික හොයන්න."
+            return SimpleNamespace(parsed=[tr_mod.Line(id=x["id"], si=si) for x in items], text=None)
+
+    monkeypatch.setattr(tr_mod.genai, "Client", lambda api_key: SimpleNamespace(models=FakeModels()))
+    t = tr_mod.Translator(api_key="x", dataset_path=tmp_path / "none.jsonl", review=False)
+    t.min_interval, t.brief = 0, {"terms": [{"en": "stone", "si": "පාෂාණ"}], "names": []}
+    assert t._translate_batch([(1, "Find the stones.")], [], []) == {1: "පාෂාණ ටික හොයන්න."}
+    assert "stone = පාෂාණ" in prompts[1]
