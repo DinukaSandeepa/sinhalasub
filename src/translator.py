@@ -42,7 +42,8 @@ Rules (measured from ~1,000 released Sri Lankan Sinhala subtitles; see docs/STYL
 - Otherwise correct spelling: keep ළ / ණ where they belong (පුළුවන්, කළා, වුණා), හොඳයි, ස්තුතියි, සමාවෙන්න; every vowel sign follows a consonant.
 - Translate every id exactly once. Never merge, split, skip or reorder ids. Do not add notes.
 - Each id is shown on screen at its own time. "continues": true means the English sentence goes on in the next id: translate only this id's own words in it (split the Sinhala sentence at a natural point, e.g. end with "...කලින්," / "...නිසා,") and never move words between ids.
-- Lines marked CONTEXT are for understanding only: do not output them."""
+- Lines marked CONTEXT are for understanding only: do not output them.
+- "speaker" (when given) is who says the line, taken from the English subtitle file ("Polina / Kiki" = first and second dialogue line, "?" = unknown). Use it with the brief's relationships to choose how they address and talk to others. Never write the speaker name into the translation."""
 
 
 MISTAKE_MIN_SCORE = 0.35  # TF-IDF similarity for a past correction to be shown
@@ -157,7 +158,9 @@ class Translator:
             parts += [f"EN: {en}\nSI: {si}" for en, si in before]
         parts.append("\nTRANSLATE these lines. Return a JSON array of {id, si}:")
         # mark sentences that run on into the next cue: Sinhala verb-final order tempts the model to swap them
-        parts.append(json.dumps([{"id": i, "en": t, **({"continues": True} if _runs_on(t) else {})}
+        spk = getattr(self, "speakers", {})
+        parts.append(json.dumps([{"id": i, "en": t, **({"speaker": spk[i]} if spk.get(i) else {}),
+                                  **({"continues": True} if _runs_on(t) else {})}
                                  for i, t in batch], ensure_ascii=False))
         if after:
             parts.append("\nCONTEXT (next lines, do not translate):")
@@ -328,8 +331,9 @@ class Translator:
         result.update(self._last_try(batch, before, after, result))
         if self.review:
             result.update(self._review(batch, before, result))
-        names, en = (self.brief or {}).get("names"), dict(batch)
-        return {i: _tone_down(en[i], _fix_names(en[i], s, names)) for i, s in result.items()}
+        names, en, spk = (self.brief or {}).get("names"), dict(batch), getattr(self, "speakers", {})
+        return {i: _tone_down(en[i], _fix_names(en[i], _drop_speaker_label(s, spk.get(i, "")), names))
+                for i, s in result.items()}
 
     def _last_try(self, batch, before, after, result: dict[int, str]) -> dict[int, str]:
         """Lines one model keeps getting wrong (e.g. Flash Lite slipping into Tamil letters) get one try on the
@@ -352,7 +356,9 @@ class Translator:
 
     def _review(self, batch, before, result: dict[int, str]) -> dict[int, str]:
         """Second pass: Gemini re-reads EN + draft SI and returns only lines it corrects."""
-        items = [{"id": i, "en": t, "si": result[i], **({"continues": True} if _runs_on(t) else {})}
+        spk = getattr(self, "speakers", {})
+        items = [{"id": i, "en": t, **({"speaker": spk[i]} if spk.get(i) else {}), "si": result[i],
+                  **({"continues": True} if _runs_on(t) else {})}
                  for i, t in batch if i in result]
         if not items:
             return {}
@@ -394,6 +400,7 @@ class Translator:
         self.brief = brief
         self.system = SYSTEM_PROMPT + ("\n\n" + render_brief(brief) if brief else "")
         lines = [(s.index, s.text) for s in subs]
+        self.speakers = {s.index: getattr(s, "speaker", "") for s in subs}  # SDH speaker tags, shown as hints
         # progress file lets an interrupted run (quota, network) resume without re-paying for done batches
         partial = out_path.with_suffix(".partial.json")
         translated: dict[int, str] = {}
@@ -531,6 +538,13 @@ def _tone_down(en: str, si: str) -> str:
     si = _EMPH.sub(r"\1", si)
     if not _ROUGH_EN.search(en) and not _ROUGH_SI.search(si):
         si = _PAN.sub(lambda m: _PAN_IRREGULAR.get(m.group(1), m.group(1) + "න්න"), si)
+    return si
+
+
+def _drop_speaker_label(si: str, speaker: str) -> str:
+    """Remove a speaker hint the model copied into the line ("Kiki: ...", "- Polina: ...")."""
+    for name in {n.strip() for n in speaker.split("/")} - {"", "?"}:
+        si = re.sub(r"(?m)^(\s*-?\s*)" + re.escape(name) + r"\s*:\s*", r"\1", si)
     return si
 
 

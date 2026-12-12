@@ -81,11 +81,31 @@ def load_clean_srt(path: Path | str) -> pysrt.SubRipFile:
     return clean_subs(load_srt(path))
 
 
+# speaker tags in SDH subtitles: "[Kiki] I can explain." / "-[Dalton laughs] Yes." / "JOHN: Hi."
+_SPK_BRACKET = re.compile(r"^\s*-?\s*[\[(]([A-Z][\w'.-]*(?:\s+[A-Z][\w'.-]*){0,2})[^\])]*[\])]\s*(\S.*)$")
+_SPK_COLON = re.compile(r"^\s*-?\s*([A-Z][A-Z0-9 .'\-]{1,30}):\s*(\S.*)$")
+
+
+def speakers(raw: str) -> str:
+    """Who says each dialogue line of a cue, from SDH speaker tags ("Polina / Kiki"); "" if the cue has none.
+
+    Only capitalised tags count ([Kiki], [Dalton laughs] -> Dalton); sound tags like [door slams] are not names."""
+    names = []
+    for ln in _ASS.sub("", _HTML.sub("", raw)).splitlines():
+        if not clean_text(ln):
+            continue  # pure SDH line, dropped from the dialogue anyway
+        m = _SPK_BRACKET.match(ln) or _SPK_COLON.match(ln)
+        names.append((m.group(1).title() if m.re is _SPK_COLON else m.group(1)) if m else "")
+    return " / ".join(n or "?" for n in names) if any(names) else ""
+
+
 def clean_subs(subs: pysrt.SubRipFile) -> pysrt.SubRipFile:
+    """Clean every cue and drop pure-SDH cues; each kept cue gets .speaker from its speaker tags ("" if none)."""
     kept = pysrt.SubRipFile()
     for sub in subs:
         text = clean_text(sub.text)
         if text:
+            sub.speaker = speakers(sub.text)
             sub.text = text
             kept.append(sub)
     kept.clean_indexes()

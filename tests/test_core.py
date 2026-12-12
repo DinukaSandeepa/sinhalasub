@@ -350,3 +350,30 @@ def test_review_runs_on_review_model_and_quota_loss_does_not_stop_run(monkeypatc
     t.min_interval = 0
     assert t._translate_batch([(1, "Okay.")], [], []) == {1: "හරි"}
     assert used == ["main-model", "lite-model"] and t.model == "main-model"  # review quota gone, run continues
+
+
+def test_speaker_tags_become_hints_not_text(tmp_path, monkeypatch):
+    from src.utils import speakers
+    assert speakers("[Kiki] I can explain.") == "Kiki"
+    assert speakers("-[woman] That.\n-[Kiki] The AC broke.") == "? / Kiki"
+    assert speakers("[Dalton laughs] Yes.") == "Dalton" and speakers("JOHN: Hi.") == "John"
+    assert speakers("[door slams]") == "" and speakers("Kiki!") == ""
+    src = tmp_path / "m_en.srt"
+    src.write_text("1\n00:00:01,000 --> 00:00:02,000\n[Kiki] I can explain.\n\n"
+                   "2\n00:00:03,000 --> 00:00:04,000\nWhat is that?\n", encoding="utf-8")
+    prompts = []
+
+    class FakeModels:
+        def generate_content(self, model, contents, config):
+            prompts.append(contents)
+            items = json.loads(contents.split("Return a JSON array of {id, si}:\n")[1].split("\n")[0])
+            return SimpleNamespace(parsed=[tr_mod.Line(id=x["id"], si="Kiki: මට කියන්න පුළුවන්.") for x in items],
+                                   text=None)
+
+    monkeypatch.setattr(tr_mod.genai, "Client", lambda api_key: SimpleNamespace(models=FakeModels()))
+    t = tr_mod.Translator(api_key="x", dataset_path=tmp_path / "none.jsonl", review=False)
+    t.min_interval = 0
+    out = t.translate_file(src, tmp_path / "m.si.srt", use_brief=False)
+    first = json.loads(prompts[0].split("Return a JSON array of {id, si}:\n")[1].split("\n")[0])
+    assert first[0]["speaker"] == "Kiki" and "speaker" not in first[1]
+    assert load_clean_srt(out)[0].text == "මට කියන්න පුළුවන්."  # copied label removed
