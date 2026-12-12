@@ -247,3 +247,31 @@ def test_daily_quota_switches_to_fallback_model(monkeypatch):
     t = tr_mod.Translator(api_key="x", model="main-model", dataset_path=tr_mod.Path("/nonexistent"))
     t.fallback_model, t.min_interval = "lite-model", 0
     assert t._call("x") == {1: "හරි"} and used == ["main-model", "lite-model"] and t.model == "lite-model"
+
+
+def test_daily_quota_rotates_keys_before_fallback_model(monkeypatch):
+    from google.genai import errors
+    used, dead = [], {("k1", "main-model"), ("k2", "main-model")}
+    calls = {"n": 0}
+
+    def client(api_key):
+        class FakeModels:
+            def generate_content(self, model, contents, config):
+                used.append((api_key, model))
+                calls["n"] += 1
+                # key 2 still has main-model quota for one request
+                if (api_key, model) in dead and not (api_key == "k2" and calls["n"] == 2):
+                    raise errors.ClientError(429, {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED",
+                                                             "message": "GenerateRequestsPerDayPerProjectPerModel"}})
+                return SimpleNamespace(parsed=[tr_mod.Line(id=1, si="හරි")], text=None)
+        return SimpleNamespace(models=FakeModels())
+
+    monkeypatch.setattr(tr_mod.genai, "Client", client)
+    monkeypatch.setenv("GEMINI_API_KEY", "k1")
+    monkeypatch.setenv("GEMINI_API_KEYS", "k2, k1")  # duplicates ignored
+    t = tr_mod.Translator(model="main-model", dataset_path=tr_mod.Path("/nonexistent"))
+    t.fallback_model, t.min_interval = "lite-model", 0
+    assert len(t.clients) == 2
+    t._call("a")  # k1 exhausted -> k2 main-model works
+    t._call("b")  # k2 now exhausted too -> fallback model, back on k1
+    assert used == [("k1", "main-model"), ("k2", "main-model"), ("k2", "main-model"), ("k1", "lite-model")]

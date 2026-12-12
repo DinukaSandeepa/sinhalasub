@@ -95,10 +95,14 @@ class Translator:
                  context_before: int = 5, context_after: int = 3, temperature: float = 0.4,
                  max_retries: int = 8, tmdb: TMDB | None = None, review: bool = True,
                  corrections_path: Path = DEFAULT_STORE):
-        api_key = api_key or os.getenv("GEMINI_API_KEY")
-        if not api_key:
+        # GEMINI_API_KEY plus optional extra keys in GEMINI_API_KEYS (comma-separated), used in turn
+        keys = [api_key] if api_key else [os.getenv("GEMINI_API_KEY", "")] + os.getenv("GEMINI_API_KEYS", "").split(",")
+        keys = list(dict.fromkeys(k.strip() for k in keys if k and k.strip()))
+        if not keys:
             raise RuntimeError("GEMINI_API_KEY is not set (see .env.example)")
-        self.client = genai.Client(api_key=api_key)
+        self.clients = [genai.Client(api_key=k) for k in keys]
+        self.client = self.clients[0]
+        self._exhausted: set[tuple[int, str]] = set()  # (key index, model) whose daily quota is used up
         self.model = model or os.getenv("TUNED_MODEL_NAME") or os.getenv("GEMINI_MODEL") or DEFAULT_MODEL
         self.fallback_model = os.getenv("GEMINI_FALLBACK_MODEL", FALLBACK_MODEL)
         self.retriever = Retriever(dataset_path)
@@ -175,14 +179,13 @@ class Translator:
                 return [Line(**x) for x in raw]
             except errors.APIError as e:
                 retryable = e.code in (429, 500, 502, 503, 504)
-                if (e.code == 429 and "PerDay" in str(e) or e.code == 404) and \
-                        self.fallback_model and (model or self.model) != self.fallback_model:
-                    log.warning("%s unavailable (%s); switching to %s for the rest of the run",
-                                model or self.model, "daily quota used up" if e.code == 429 else "not found",
-                                self.fallback_model)
-                    self.model = model = self.fallback_model
-                    continue
-                if e.code == 429 and "PerDay" in str(e):
+                daily = e.code == 429 and "PerDay" in str(e)
+                if daily or e.code == 404:
+                    nxt = self._reroute(model or self.model, quota=daily)
+                    if nxt:
+                        model = nxt
+                        continue
+                if daily:
                     raise RuntimeError("Gemini daily request quota used up; rerun tomorrow "
                                        "(finished batches are kept) or enable billing") from e
                 if not retryable or attempt == self.max_retries:
@@ -205,6 +208,22 @@ class Translator:
                 wait = min(120, 2 ** attempt * 10)
                 log.warning("Network error (%s), retry in %ss", type(e).__name__, wait)
                 time.sleep(wait)
+        return None
+
+    def _reroute(self, model: str, quota: bool) -> str | None:
+        """After a daily-quota (or unknown-model) error: the same model on the next key with quota left,
+        else the fallback model on any key. Switches self.client/self.model for the rest of the run."""
+        k = self.clients.index(self.client)
+        self._exhausted.add((k, model))
+        candidates = ([model] if quota else []) + \
+            ([self.fallback_model] if self.fallback_model and self.fallback_model != model else [])
+        for m in candidates:
+            for j in range(len(self.clients)):
+                if (j, m) not in self._exhausted:
+                    log.warning("key %d/%d: %s %s; continuing with key %d/%d on %s", k + 1, len(self.clients), model,
+                                "daily quota used up" if quota else "not available", j + 1, len(self.clients), m)
+                    self.client, self.model = self.clients[j], m
+                    return m
         return None
 
     def _call(self, prompt: str, temperature: float | None = None) -> dict[int, str]:
