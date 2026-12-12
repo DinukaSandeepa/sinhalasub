@@ -112,6 +112,9 @@ class Translator:
         self.fallback_model = os.getenv("GEMINI_FALLBACK_MODEL", FALLBACK_MODEL)
         # the review pass reviews well on Flash Lite (6-film test), which keeps Flash's small quota for translating
         self.review_model = os.getenv("GEMINI_REVIEW_MODEL", FALLBACK_MODEL)
+        # the brief reads the whole script (~20k tokens); a thinking model like Hydrogen takes minutes for it,
+        # Flash Lite seconds, and summarising names/tone/terms doesn't need the strongest model
+        self.brief_model = os.getenv("GEMINI_BRIEF_MODEL", FALLBACK_MODEL)
         self.retriever = Retriever(dataset_path)
         self.batch_size = batch_size
         self.context_before = context_before
@@ -269,10 +272,13 @@ class Translator:
         script = "\n".join(s.text.replace("\n", " ") for s in subs)[:150_000]  # ~40k tokens max
         prompt = (f"TMDB INFO:\n{json.dumps(info, ensure_ascii=False, indent=1) if info else 'not available'}"
                   f"\n\nFULL ENGLISH DIALOGUE:\n{script}")
-        # tuned models only know line translation, so analysis uses the base model
-        model = self.model if not self.model.startswith("tunedModels/") else \
-            (os.getenv("GEMINI_MODEL") or DEFAULT_MODEL).split(",")[0].strip()
-        brief = self._generate(prompt, Brief, BRIEF_PROMPT, model=model)
+        model = self.brief_model or (self.model if not self.model.startswith("tunedModels/") else
+                                     (os.getenv("GEMINI_MODEL") or DEFAULT_MODEL).split(",")[0].strip())
+        saved = self.client, self.model  # a quota switch while building the brief must not change the translator's model
+        try:
+            brief = self._generate(prompt, Brief, BRIEF_PROMPT, model=model)
+        finally:
+            self.client, self.model = saved
         if not brief:
             return None
         b = brief.model_dump()

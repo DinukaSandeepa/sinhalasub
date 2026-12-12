@@ -1,5 +1,7 @@
 """Web UI for the translator.  Run:  streamlit run app.py"""
+import contextlib
 import json
+import logging
 import os
 import re
 from pathlib import Path
@@ -9,7 +11,7 @@ import pysrt
 import streamlit as st
 from dotenv import load_dotenv
 
-load_dotenv()
+load_dotenv(override=True)  # re-read on every rerun, so keys added to .env are picked up without a restart
 
 from src.corrections import DEFAULT_STORE, learn  # noqa: E402
 from src.movie_context import TMDB  # noqa: E402
@@ -26,8 +28,27 @@ st.set_page_config(page_title="Sinhala Sub Translator", layout="wide")
 
 
 @st.cache_resource(show_spinner="Loading example dataset (about 20 s, first time only)...")
-def get_translator(model: str, review: bool) -> Translator:
+def get_translator(model: str, review: bool, keys: str = "") -> Translator:
+    """Cached per model/review/keys: a new key in .env gives a fresh translator that uses it."""
     return Translator(model=model, review=review)
+
+
+def gemini_keys() -> str:
+    return f"{os.getenv('GEMINI_API_KEY', '')},{os.getenv('GEMINI_API_KEYS', '')}"
+
+
+@contextlib.contextmanager
+def gemini_status(box):
+    """Show the translator's warnings (retries, overload waits, key/model switches) in `box` while Gemini works."""
+    class ToBox(logging.Handler):
+        def emit(self, record):
+            box.info(f"Gemini: {record.getMessage()}")
+    handler, logger = ToBox(level=logging.WARNING), logging.getLogger("src.translator")
+    logger.addHandler(handler)
+    try:
+        yield
+    finally:
+        logger.removeHandler(handler)
 
 
 @st.cache_data(show_spinner=False, ttl=3600)
@@ -139,12 +160,15 @@ if brief and override and tmdb_id != override:
 c1, c2 = st.columns(2)
 if c1.button("Rebuild brief" if brief else "Build brief", use_container_width=True):
     brief_path.unlink(missing_ok=True)
-    with st.spinner("Asking Gemini to read the script..."):
+    status = st.empty()
+    with st.spinner("Asking Gemini to read the script..."), gemini_status(status):
         try:
-            brief = get_translator(model, review).load_brief(in_path, brief_path, subs, override)
+            brief = get_translator(model, review, gemini_keys()).load_brief(in_path, brief_path, subs, override)
         except Exception as e:
-            st.error(f"Brief failed: {e}")
+            st.session_state.brief_error = f"Brief failed: {e}"  # shown after the rerun
     st.rerun()
+if err := st.session_state.pop("brief_error", None):
+    st.error(err)
 
 if brief:
     with st.form("brief"):
@@ -211,9 +235,10 @@ if out_path.exists():
 
 resume = partial_path.exists()
 if st.button("Resume translation" if resume else "Start translation", type="primary", use_container_width=True):
-    tr = get_translator(model, review)
+    tr = get_translator(model, review, gemini_keys())
     tr.batch_size = batch_size
     bar = st.progress(0.0, text="Starting... (building the brief first if needed)")
+    status = st.empty()
     table = st.empty()
     recent: list[dict] = []
 
@@ -224,7 +249,8 @@ if st.button("Resume translation" if resume else "Start translation", type="prim
                         column_config=WIDE)
 
     try:
-        tr.translate_file(in_path, out_path, tmdb_override=override, on_progress=on_progress)
+        with gemini_status(status):
+            tr.translate_file(in_path, out_path, tmdb_override=override, on_progress=on_progress)
         st.rerun()
     except Exception as e:
         st.error(f"Stopped: {e}. Finished batches are saved; press Resume to continue.")
