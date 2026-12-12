@@ -36,6 +36,9 @@ def counts(lines):
 
 
 def main():
+    import logging
+    logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(message)s")
+    logging.getLogger("src.translator").setLevel(logging.DEBUG)  # shows each review fix
     ap = argparse.ArgumentParser()
     ap.add_argument("tag")
     ap.add_argument("--film", help="a film in data/raw_pairs: sets --en/--si/--brief and hides that film "
@@ -47,6 +50,7 @@ def main():
     ap.add_argument("--n", type=int, default=300)
     ap.add_argument("--context", type=int, default=5)
     ap.add_argument("--spoken-examples", action="store_true")
+    ap.add_argument("--review", action="store_true", help="run the second Gemini pass per batch")
     ap.add_argument("--model", default="gemini-3.5-flash-lite")
     ap.add_argument("--exclude", default="endgame", help="hide example lines whose source contains this")
     a = ap.parse_args()
@@ -68,7 +72,7 @@ def main():
     if out.exists():
         hyp = {int(k): v for k, v in json.loads(out.read_text()).items()}
     else:
-        tr = T.Translator(model=a.model, review=False, context_before=a.context)
+        tr = T.Translator(model=a.model, review=a.review, context_before=a.context)
         tr.fallback_model = None  # stay on the model under test
         tr.corrections = T.Retriever(Path("/nonexistent"))
         brief = json.loads(Path(a.brief).read_text()) if a.brief else None
