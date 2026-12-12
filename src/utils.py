@@ -116,11 +116,19 @@ def broken_sinhala(text: str) -> bool:
     return bool(_STRAY_SIGN.search(text))
 
 
+_MIXED_WORD = re.compile(r"[\u0d80-\u0dff\u200d][A-Za-z]|[A-Za-z][\u0d80-\u0dff]")
+
+
+def mixed_word(text: str) -> bool:
+    """True when Latin and Sinhala letters touch inside one word, e.g. 'හැdle' (half-translated word)."""
+    return bool(_MIXED_WORD.search(text))
+
+
 def validate_translations(ids: list[int], result: dict[int, str]) -> list[int]:
     """Return ids that are missing, empty, not Sinhala, mixed with another script, or malformed."""
     return [i for i in ids
             if not result.get(i, "").strip() or not has_sinhala(result[i]) or foreign_script(result[i])
-            or broken_sinhala(result[i])]
+            or broken_sinhala(result[i]) or mixed_word(result[i])]
 
 
 # ---- filename -> title / year ------------------------------------------------

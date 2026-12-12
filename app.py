@@ -24,8 +24,8 @@ st.set_page_config(page_title="Sinhala Sub Translator", layout="wide")
 
 
 @st.cache_resource(show_spinner="Loading example dataset (about 20 s, first time only)...")
-def get_translator(model: str) -> Translator:
-    return Translator(model=model)
+def get_translator(model: str, review: bool) -> Translator:
+    return Translator(model=model, review=review)
 
 
 @st.cache_data(show_spinner=False, ttl=3600)
@@ -47,6 +47,8 @@ tmdb = TMDB()
 with st.sidebar:
     st.header("Settings")
     model = st.text_input("Gemini model", os.getenv("TUNED_MODEL_NAME") or os.getenv("GEMINI_MODEL") or DEFAULT_MODEL)
+    review = st.checkbox("Review pass", True, help="Second Gemini request per batch that fixes wrong meaning, "
+                         "too-rough speech and text moved between lines. Doubles requests.")
     batch_size = st.slider("Lines per request", 20, 100, 50, 10,
                            help="Bigger = fewer requests (free tier: 500/day) but more lines redone if one fails.")
     st.caption(f"TMDB: {'on' if tmdb.enabled else 'off, set TMDB_API_KEY in .env'}  |  "
@@ -135,7 +137,7 @@ if c1.button("Rebuild brief" if brief else "Build brief", use_container_width=Tr
     brief_path.unlink(missing_ok=True)
     with st.spinner("Asking Gemini to read the script..."):
         try:
-            brief = get_translator(model).load_brief(in_path, brief_path, subs, override)
+            brief = get_translator(model, review).load_brief(in_path, brief_path, subs, override)
         except Exception as e:
             st.error(f"Brief failed: {e}")
     st.rerun()
@@ -179,7 +181,7 @@ if out_path.exists():
 
 resume = partial_path.exists()
 if st.button("Resume translation" if resume else "Start translation", type="primary", use_container_width=True):
-    tr = get_translator(model)
+    tr = get_translator(model, review)
     tr.batch_size = batch_size
     bar = st.progress(0.0, text="Starting... (building the brief first if needed)")
     table = st.empty()

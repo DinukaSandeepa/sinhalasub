@@ -13,6 +13,7 @@ from pydantic import BaseModel
 from tqdm import tqdm
 
 from .movie_context import TMDB
+from .corrections import DEFAULT_STORE
 from .rag_retriever import Retriever
 from .utils import foreign_script, load_clean_srt, validate_translations
 
@@ -37,6 +38,15 @@ Rules (measured from ~1,000 released Sri Lankan Sinhala subtitles; see docs/STYL
 - Each id is shown on screen at its own time. "continues": true means the English sentence goes on in the next id: translate only this id's own words in it (split the Sinhala sentence at a natural point, e.g. end with "...කලින්," / "...නිසා,") and never move words between ids.
 - Lines marked CONTEXT are for understanding only: do not output them."""
 
+
+MISTAKE_MIN_SCORE = 0.35  # TF-IDF similarity for a past correction to be shown
+
+REVIEW_PROMPT = """REVIEW the draft Sinhala ("si") of these subtitle lines like a strict Sri Lankan subtitle editor. Change a line ONLY if it has a real problem:
+- wrong meaning: wrong word sense (e.g. "parties" as political parties පක්ෂ instead of පාටි), wrong subject or pronoun ("she" written as "it"), meaning lost or added, an idiom translated word for word
+- a dictionary word where Sri Lankans would say something else (e.g. "a serious gallery" as බරපතළ ගැලරියක්)
+- rough forms (ඉඳපන්, කියපන්, අහපන් and every other -පන් command, උඹ, තෝ) when the English is not rough or the brief says these speakers use ඔයා: replace them with the plain form (ඉන්න, කියන්න, අහන්න), never with another -පන් form. Someone talking to their boss or an elder never uses them
+- words moved into a neighbouring id: each id is shown on screen at its own time; when a sentence runs across ids ("continues": true), each id must carry only its own part
+Keep the "-" dialogue dashes exactly as in the draft. Never add meaning that is not in the English. Leave every other line out. Return a JSON array of {id, si} with ONLY the corrected lines, or [] if nothing needs fixing."""
 
 BRIEF_PROMPT = """You prepare a translation brief for translating this movie/show's English subtitles into casual spoken Sri Lankan Sinhala.
 Use the TMDB info (if any) and the full dialogue below.
@@ -77,7 +87,8 @@ class Translator:
     def __init__(self, api_key: str | None = None, model: str | None = None,
                  dataset_path: Path = Path("data/dataset.jsonl"), batch_size: int = 50,
                  context_before: int = 5, context_after: int = 3, temperature: float = 0.4,
-                 max_retries: int = 8, tmdb: TMDB | None = None):
+                 max_retries: int = 8, tmdb: TMDB | None = None, review: bool = True,
+                 corrections_path: Path = DEFAULT_STORE):
         api_key = api_key or os.getenv("GEMINI_API_KEY")
         if not api_key:
             raise RuntimeError("GEMINI_API_KEY is not set (see .env.example)")
@@ -94,6 +105,9 @@ class Translator:
         self._last_call = 0.0
         self.tmdb = tmdb or TMDB()
         self.system = SYSTEM_PROMPT
+        self.review = review  # second Gemini pass per batch that fixes wrong meaning / register / timing
+        self.corrections_path = corrections_path
+        self.corrections = Retriever(corrections_path)  # reloaded per file, so new fixes count right away
         log.info("Model: %s | RAG examples: %d", self.model, len(self.retriever))
 
     # ---- prompt -----------------------------------------------------------------
@@ -104,6 +118,7 @@ class Translator:
         if examples:
             parts.append("Reference translations from real Sri Lankan subtitles (follow this style):")
             parts += [f"EN: {e['text_input']}\nSI: {e['output']}" for e in examples]
+        parts += self._mistakes(batch)
         if before:
             parts.append("\nCONTEXT (previous lines, already translated):")
             parts += [f"EN: {en}\nSI: {si}" for en, si in before]
@@ -115,6 +130,19 @@ class Translator:
             parts.append("\nCONTEXT (next lines, do not translate):")
             parts += [f"EN: {t}" for t in after]
         return "\n".join(parts)
+
+    def _mistakes(self, batch) -> list[str]:
+        """Human corrections of earlier output on similar English lines (see src/corrections.py)."""
+        hits = self.corrections.search([t for _, t in batch], k_per_query=1, max_total=10, min_score=MISTAKE_MIN_SCORE)
+        if not hits:
+            return []
+        out = ["PAST MISTAKES on similar lines, corrected by a human editor. Never repeat these mistakes:"]
+        for h in hits:
+            wrong = h.get("wrong", "")
+            # don't echo garbled other-script text back into the prompt: it invites the same drift
+            show_wrong = wrong and not validate_translations([0], {0: wrong})
+            out.append(f"EN: {h['text_input']}" + (f"\nWRONG: {wrong}" if show_wrong else "") + f"\nRIGHT: {h['output']}")
+        return out
 
     # ---- API call -----------------------------------------------------------------
     def _generate(self, prompt: str, schema, system: str, model: str | None = None,
@@ -211,19 +239,53 @@ class Translator:
         # re-ask only for bad ids, showing the model its mistake; temperature 0 makes a repeat less likely
         for _ in range(3):
             missing = validate_translations(ids, result)
-            if not missing:
+            spill = _spilled(batch, result) - set(missing)
+            if not missing and not spill:
                 break
-            log.warning("Re-translating %d missing/invalid lines", len(missing))
-            sub = [(i, t) for i, t in batch if i in missing]
+            log.warning("Re-translating %d lines (%d invalid, %d with words moved across a split sentence)",
+                        len(missing) + len(spill), len(missing), len(spill))
+            sub = [(i, t) for i, t in batch if i in missing or i in spill]
             # long example-heavy prompts make flash-lite drift into other Indic scripts; retry without them
             prompt = self._build_prompt(sub, before, after, examples=False)
             bad = [f"id {i}: {result[i]}" for i in missing if result.get(i)]
             if bad:
                 prompt += ("\n\nYOUR PREVIOUS ANSWER WAS REJECTED: it mixed in letters from other scripts "
-                           "(Tamil, Kannada, Malayalam, Telugu, Korean, ...). Write ONLY Sinhala letters "
+                           "(Tamil, Kannada, Malayalam, Telugu, Korean, ...) or English letters glued to a Sinhala word. "
+                           "Write ONLY Sinhala letters "
                            "(plus English for brand names). Rejected:\n" + "\n".join(bad))
-            result.update({i: s for i, s in self._call(prompt, temperature=0).items() if i in missing})
+            if spill:
+                prompt += ("\n\nYOUR PREVIOUS ANSWER MOVED WORDS BETWEEN SUBTITLES: these English sentences run "
+                           "across two ids, and your Sinhala put part of one id's meaning into the other. Each id is "
+                           "shown on screen at its own time; keep each id's own words in that id. Rejected:\n" +
+                           "\n".join(f"id {i}: EN {dict(batch)[i]!r} -> SI {result[i]!r}" for i in sorted(spill)))
+            result.update({i: s for i, s in self._call(prompt, temperature=0).items()
+                           if i in missing or i in spill})
+        if self.review:
+            result.update(self._review(batch, before, result))
         return result
+
+    def _review(self, batch, before, result: dict[int, str]) -> dict[int, str]:
+        """Second pass: Gemini re-reads EN + draft SI and returns only lines it corrects."""
+        items = [{"id": i, "en": t, "si": result[i], **({"continues": True} if _runs_on(t) else {})}
+                 for i, t in batch if i in result]
+        if not items:
+            return {}
+        ctx = "".join(f"EN: {en}\nSI: {si}\n" for en, si in before)
+        prompt = "\n".join(self._mistakes(batch)) + "\n" + \
+            (f"CONTEXT (previous lines):\n{ctx}\n" if ctx else "") + REVIEW_PROMPT + "\n" + \
+            json.dumps(items, ensure_ascii=False)
+        fixes = {i: s for i, s in self._call(prompt, temperature=0.2).items()
+                 if i in result and s != result[i] and not validate_translations([i], {i: s})
+                 and _dashes(s) == _dashes(result[i])}  # a dash marks a speaker change; the review must not move them
+        # a fix must not create a new timing spill
+        before_spill = _spilled(batch, result)
+        new_spill = _spilled(batch, {**result, **fixes}) - before_spill
+        fixes = {i: s for i, s in fixes.items() if i not in new_spill}
+        for i, s in fixes.items():
+            log.debug("review id %d: %r -> %r", i, result[i], s)
+        if fixes:
+            log.info("Review fixed %d of %d lines", len(fixes), len(items))
+        return fixes
 
     # ---- public -------------------------------------------------------------------
     def translate_file(self, in_path: Path, out_path: Path, tmdb_override: str | None = None,
@@ -232,6 +294,7 @@ class Translator:
         subs = load_clean_srt(in_path)
         if not subs:
             raise ValueError(f"No dialogue found in {in_path}")
+        self.corrections = Retriever(self.corrections_path)
         brief = self.load_brief(in_path, out_path.with_suffix(".brief.json"), subs, tmdb_override) \
             if use_brief else None
         self.system = SYSTEM_PROMPT + ("\n\n" + render_brief(brief) if brief else "")
@@ -266,6 +329,11 @@ class Translator:
 
         out_path.parent.mkdir(parents=True, exist_ok=True)
         subs.save(str(out_path), encoding="utf-8")
+        # what the machine wrote, so `main.py learn` can diff a hand-edited copy against it
+        en = dict(lines)
+        out_path.with_suffix(".machine.json").write_text(json.dumps(
+            [{"start": s.start.ordinal, "en": en[s.index], "si": s.text} for s in subs if s.index not in failed],
+            ensure_ascii=False), encoding="utf-8")
         partial.unlink(missing_ok=True)
         return out_path
 
@@ -293,6 +361,25 @@ def render_brief(b: dict) -> str:
     if b.get("terms"):
         parts.append("Fixed terms: " + "; ".join(f"{t['en']} = {t['si']}" for t in b["terms"]))
     return "\n".join(parts)
+
+
+def _spilled(batch: list[tuple[int, str]], result: dict[int, str]) -> set[int]:
+    """Ids of split-sentence pairs whose Sinhala moved words from one cue into the other.
+
+    In ~780k human cue pairs, Sinhala/English length ratio is 0.57-1.47 (5th-95th pct); one cue over 1.8x while
+    its continuation is under 0.75x (or the reverse) is the signature of text shown at the wrong time."""
+    out = set()
+    for (i, t), (j, u) in zip(batch, batch[1:]):
+        if not (_runs_on(t) and i in result and j in result and len(t) >= 15 and len(u) >= 15):
+            continue
+        ri, rj = len(result[i]) / len(t), len(result[j]) / len(u)
+        if (ri > 1.8 and rj < 0.75) or (rj > 1.8 and ri < 0.75):
+            out |= {i, j}
+    return out
+
+
+def _dashes(text: str) -> int:
+    return sum(line.lstrip().startswith("-") for line in text.split("\n"))
 
 
 def _runs_on(text: str) -> bool:

@@ -81,6 +81,8 @@ def test_translate_file_with_fake_gemini(tmp_path, monkeypatch):
                     setting="s", tone="casual", names=[tr_mod.Pair(en="John", si="ජෝන්")],
                     relationships=[tr_mod.Relation(between="John -> Mary", address="ඔයා")], terms=[]))
             assert "John = ජෝන්" in config.system_instruction
+            if "REVIEW the draft" in contents:
+                return SimpleNamespace(parsed=[], text=None)
             calls.append(contents)
             items = json.loads(contents.split("Return a JSON array of {id, si}:\n")[1].split("\n")[0])
             # first call skips the last id to exercise the re-ask path
@@ -146,3 +148,76 @@ def test_broken_sinhala():
     assert broken_sinhala("පරණ යාළුවා, බයි!ෝ") and broken_sinhala("එ්ක")  # vowel sign after independent vowel
     assert not any(map(broken_sinhala, ["ප්‍රශ්නේ", "ශ්‍රී ලංකාව", "ක්‍ෂේත්‍රය", "ත්‍රොම්බි", "මොකක්ද?"]))
     assert validate_translations([1], {1: "ෙඔව්"}) == [1]
+
+
+def test_mixed_word():
+    from src.utils import mixed_word, validate_translations
+    assert mixed_word("සල්ලිකාරයෙක්ව හැdle කරන්න") and mixed_word("FBIයට")
+    assert not mixed_word("AC එක කැඩුණා") and not mixed_word("ඒසී එක")
+    assert validate_translations([1, 2], {1: "හැdle කරන්න", 2: "හරි"}) == [1]
+
+
+def test_review_applies_fixes_but_keeps_dashes(tmp_path, monkeypatch):
+    src = tmp_path / "movie_en.srt"
+    src.write_text(EN, encoding="utf-8")
+
+    class FakeModels:
+        def generate_content(self, model, contents, config):
+            if "REVIEW the draft" in contents:  # fix id 1; id 2's "fix" adds a speaker dash -> must be rejected
+                return SimpleNamespace(parsed=[tr_mod.Line(id=1, si="හොඳයි"), tr_mod.Line(id=2, si="- වැරදි")],
+                                       text=None)
+            items = json.loads(contents.split("Return a JSON array of {id, si}:\n")[1].split("\n")[0])
+            return SimpleNamespace(parsed=[tr_mod.Line(id=x["id"], si="කෙටුම්පත") for x in items], text=None)
+
+    monkeypatch.setattr(tr_mod.genai, "Client", lambda api_key: SimpleNamespace(models=FakeModels()))
+    monkeypatch.setattr(tr_mod.Retriever, "search", lambda self, q, **kw: [])
+    t = tr_mod.Translator(api_key="x", dataset_path=tmp_path / "none.jsonl", batch_size=2)
+    out = t.translate_file(src, tmp_path / "out.si.srt", use_brief=False)
+    assert [s.text for s in load_clean_srt(out)] == ["හොඳයි", "කෙටුම්පත", "කෙටුම්පත", "කෙටුම්පත"]
+
+
+def test_spilled_detects_words_moved_across_split_sentence():
+    from src.translator import _spilled
+    batch = [(1, "The cow's gaze is my own,"), (2, "reminding me that we're all just one look, one meal away"),
+             (3, "from the abyss.")]
+    moved = {1: "ගවයෙක් මාව දිහා බලන් ඉන්නවා වගේ, මතක් කරලා දෙනවා අපි හැමෝම එක බැල්මකින්,",
+             2: "එක වේලකින් ඈත් වෙලා ඉන්නේ කියලා", 3: "අගාධයකින්."}
+    fine = {1: "ඒ හරකාගේ බැල්ම මගේම තමයි,", 2: "මතක් කරනවා අපි හැමෝම එක බැල්මක්, එක වේලක් දුරින්",
+            3: "අගාධයේ ඉඳන්."}
+    assert _spilled(batch, moved) == {1, 2} and _spilled(batch, fine) == set()
+
+
+def test_learn_from_hand_edits_and_show_past_mistakes(tmp_path, monkeypatch):
+    import pysrt
+    from src.corrections import learn
+    src = tmp_path / "movie_en.srt"
+    src.write_text(EN, encoding="utf-8")
+    store = tmp_path / "corrections.jsonl"
+    prompts = []
+
+    class FakeModels:
+        def generate_content(self, model, contents, config):
+            prompts.append(contents)
+            if "REVIEW the draft" in contents:
+                return SimpleNamespace(parsed=[], text=None)
+            items = json.loads(contents.split("Return a JSON array of {id, si}:\n")[1].split("\n")[0])
+            return SimpleNamespace(parsed=[tr_mod.Line(id=x["id"], si="ඔබ කොහෙද යන්නේ") for x in items], text=None)
+
+    monkeypatch.setattr(tr_mod.genai, "Client", lambda api_key: SimpleNamespace(models=FakeModels()))
+    monkeypatch.setattr(tr_mod.Retriever, "search", tr_mod.Retriever.search)  # real search, empty dataset
+    t = tr_mod.Translator(api_key="x", dataset_path=tmp_path / "none.jsonl", batch_size=4, corrections_path=store)
+    out = t.translate_file(src, tmp_path / "out.si.srt", use_brief=False)
+    assert (tmp_path / "out.si.machine.json").exists()
+    assert not any("PAST MISTAKES" in p for p in prompts)  # nothing learned yet
+
+    subs = pysrt.open(str(out), encoding="utf-8")
+    subs[0].text = "ඔයා කොහෙද යන්නේ?"  # the human fix
+    subs[1].text = "not sinhala"       # ignored: not clean Sinhala
+    subs.save(str(out), encoding="utf-8")
+    assert learn(out, store) == 1 and learn(out, store) == 0  # deduplicated
+
+    prompts.clear()
+    t.translate_file(src, tmp_path / "again.si.srt", use_brief=False)
+    first = prompts[0]
+    assert "PAST MISTAKES" in first and "WRONG: ඔබ කොහෙද යන්නේ" in first and "RIGHT: ඔයා කොහෙද යන්නේ?" in first
+    assert any("PAST MISTAKES" in p and "REVIEW the draft" in p for p in prompts)
