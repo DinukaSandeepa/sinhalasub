@@ -377,3 +377,25 @@ def test_speaker_tags_become_hints_not_text(tmp_path, monkeypatch):
     first = json.loads(prompts[0].split("Return a JSON array of {id, si}:\n")[1].split("\n")[0])
     assert first[0]["speaker"] == "Kiki" and "speaker" not in first[1]
     assert load_clean_srt(out)[0].text == "මට කියන්න පුළුවන්."  # copied label removed
+
+
+def test_ranked_model_list_moves_down_on_daily_quota(monkeypatch):
+    from google.genai import errors
+    used, dead = [], {"model-a"}
+
+    class FakeModels:
+        def generate_content(self, model, contents, config):
+            used.append(model)
+            if model in dead:
+                raise errors.ClientError(429, {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED",
+                                                         "message": "GenerateRequestsPerDayPerProjectPerModel"}})
+            return SimpleNamespace(parsed=[tr_mod.Line(id=1, si="හරි")], text=None)
+
+    monkeypatch.setattr(tr_mod.genai, "Client", lambda api_key: SimpleNamespace(models=FakeModels()))
+    t = tr_mod.Translator(api_key="x", model="model-a, model-b", dataset_path=tr_mod.Path("/nonexistent"))
+    t.fallback_model, t.min_interval = "lite-model", 0
+    assert t.models == ["model-a", "model-b"]
+    t._call("x")
+    dead.add("model-b")
+    t._call("y")
+    assert used == ["model-a", "model-b", "model-b", "lite-model"] and t.model == "lite-model"

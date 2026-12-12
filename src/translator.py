@@ -19,7 +19,9 @@ from .utils import foreign_script, load_clean_srt, validate_translations
 
 log = logging.getLogger(__name__)
 
-DEFAULT_MODEL = "gemini-3.5-flash"  # closest to human subtitles in the 8-film test
+# best first; each has its own free daily quota (~20/key), and the run moves down the list as they run out.
+# 8-film test chrF: 4-hydrogen 40.1, 3.7-flash 39.6, 3.8-flash 39.1, 3.5-flash 39.0, 3.6-flash 37.8
+DEFAULT_MODEL = "gemini-4-hydrogen,gemini-3.7-flash,gemini-3.8-flash,gemini-3.5-flash,gemini-3.6-flash"
 FALLBACK_MODEL = "gemini-3.5-flash-lite"  # bigger free quota; used when the main model's daily quota runs out
 
 SYSTEM_PROMPT = """You translate English movie subtitles into natural, casual, spoken Sri Lankan Sinhala (කටවහර / කතා කරන භාෂාව), the way people actually talk in Sri Lanka.
@@ -104,7 +106,9 @@ class Translator:
         self.clients = [genai.Client(api_key=k) for k in keys]
         self.client = self.clients[0]
         self._exhausted: set[tuple[int, str]] = set()  # (key index, model) whose daily quota is used up
-        self.model = model or os.getenv("TUNED_MODEL_NAME") or os.getenv("GEMINI_MODEL") or DEFAULT_MODEL
+        chain = model or os.getenv("TUNED_MODEL_NAME") or os.getenv("GEMINI_MODEL") or DEFAULT_MODEL
+        self.models = [m.strip() for m in chain.split(",") if m.strip()]  # GEMINI_MODEL may be a ranked list
+        self.model = self.models[0]
         self.fallback_model = os.getenv("GEMINI_FALLBACK_MODEL", FALLBACK_MODEL)
         # the review pass reviews well on Flash Lite (6-film test), which keeps Flash's small quota for translating
         self.review_model = os.getenv("GEMINI_REVIEW_MODEL", FALLBACK_MODEL)
@@ -236,12 +240,15 @@ class Translator:
         return None
 
     def _reroute(self, model: str, quota: bool) -> str | None:
-        """After a daily-quota (or unknown-model) error: the same model on the next key with quota left,
-        else the fallback model on any key. Switches self.client/self.model for the rest of the run."""
+        """After a daily-quota (or unknown-model) error: the same model on the next key with quota left, then the
+        next models in the ranked list (any key), then the fallback model. Switches self.client/self.model."""
         k = self.clients.index(self.client)
         self._exhausted.add((k, model))
-        candidates = ([model] if quota else []) + \
-            ([self.fallback_model] if self.fallback_model and self.fallback_model != model else [])
+        if not quota:  # unknown model: no key will have it
+            self._exhausted.update((j, model) for j in range(len(self.clients)))
+        later = self.models[self.models.index(model) + 1:] if model in self.models else []
+        candidates = list(dict.fromkeys(([model] if quota else []) + later +
+                                        ([self.fallback_model] if self.fallback_model else [])))
         for m in candidates:
             for j in range(len(self.clients)):
                 if (j, m) not in self._exhausted:
@@ -264,7 +271,7 @@ class Translator:
                   f"\n\nFULL ENGLISH DIALOGUE:\n{script}")
         # tuned models only know line translation, so analysis uses the base model
         model = self.model if not self.model.startswith("tunedModels/") else \
-            os.getenv("GEMINI_MODEL") or DEFAULT_MODEL
+            (os.getenv("GEMINI_MODEL") or DEFAULT_MODEL).split(",")[0].strip()
         brief = self._generate(prompt, Brief, BRIEF_PROMPT, model=model)
         if not brief:
             return None
@@ -339,7 +346,9 @@ class Translator:
         """Lines one model keeps getting wrong (e.g. Flash Lite slipping into Tamil letters) get one try on the
         other model; only valid answers are kept."""
         missing = validate_translations([i for i, _ in batch], result)
-        alt = self.fallback_model if self.model != self.fallback_model else os.getenv("GEMINI_MODEL") or DEFAULT_MODEL
+        strong = self.models + [(os.getenv("GEMINI_MODEL") or DEFAULT_MODEL).split(",")[0].strip()]
+        alt = self.fallback_model if self.model != self.fallback_model else \
+            next((m for m in strong if m != self.model), None)
         if not missing or not alt or alt == self.model:
             return {}
         log.warning("Last try for %d lines on %s", len(missing), alt)
