@@ -16,7 +16,7 @@ cp .env.example .env   # then set GEMINI_API_KEY
 streamlit run app.py
 ```
 
-Opens http://localhost:8501: upload an English `.srt`/`.ass`/`.ssa` (or pick one from `input_srt/`), choose the TMDB match from the search results (or skip), build and edit the movie brief (name spellings, how characters address each other, fixed terms), then translate with a live progress bar and newest lines shown as they arrive. Finished files are listed in the sidebar for download. An interrupted run shows **Resume**.
+Opens http://localhost:8501: upload an English `.srt`/`.ass`/`.ssa` (or pick one from `input_srt/`), choose the TMDB match from the search results (or skip), build and edit the movie brief (name spellings, how characters address each other, fixed terms), then translate with a live progress bar and newest lines shown as they arrive. Finished files are listed in the sidebar for download. An interrupted run shows **Resume**. After translating, **5. Review & teach** shows every line next to its English; fix any Sinhala line and press **Save & learn** to update the .srt and add the fix to the correction memory (same as `main.py learn`). Line breaks are shown as ` / `.
 
 ## 1. Build the dataset (optional but recommended)
 

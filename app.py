@@ -5,11 +5,13 @@ import re
 from pathlib import Path
 
 import pandas as pd
+import pysrt
 import streamlit as st
 from dotenv import load_dotenv
 
 load_dotenv()
 
+from src.corrections import DEFAULT_STORE, learn  # noqa: E402
 from src.movie_context import TMDB  # noqa: E402
 from src.translator import DEFAULT_MODEL, Translator  # noqa: E402
 from src.utils import guess_media, load_clean_srt  # noqa: E402
@@ -53,6 +55,8 @@ with st.sidebar:
                            help="Bigger = fewer requests (free tier: 500/day) but more lines redone if one fails.")
     st.caption(f"TMDB: {'on' if tmdb.enabled else 'off, set TMDB_API_KEY in .env'}  |  "
                f"limit {os.getenv('GEMINI_RPM', '10')} requests/min")
+    n_fixes = sum(1 for line in DEFAULT_STORE.open(encoding="utf-8") if line.strip()) if DEFAULT_STORE.exists() else 0
+    st.caption(f"Correction memory: {n_fixes} fixes learned")
     st.divider()
     st.header("Finished")
     done = sorted(OUT.glob("*.si.srt"), key=lambda p: p.stat().st_mtime, reverse=True)
@@ -170,10 +174,36 @@ st.subheader("4. Translate")
 if out_path.exists():
     st.success(f"Done: {out_path.name}")
     download(out_path, "Download Sinhala .srt", key="main-dl")
-    with st.expander("Preview"):
-        st.dataframe(pd.DataFrame([{"#": s.index, "EN": e.text, "SI": s.text}
-                                   for s, e in zip(load_clean_srt(out_path), subs)]),
-                     use_container_width=True, hide_index=True, height=400, column_config=WIDE)
+    # ---- review & teach: edit lines, save them, and store the fixes in the correction memory
+    st.subheader("5. Review & teach")
+    st.caption("Fix any Sinhala line below, then press **Save & learn**. Edits go into the .srt and are "
+               "remembered, so similar lines in future translations avoid the same mistake. "
+               "Line breaks are shown as ` / `.")
+    srt = pysrt.open(str(out_path), encoding="utf-8")
+    en_at = {s.start.ordinal: s.text for s in subs}
+    BR = " / "
+    rows = [{"#": s.index, "EN": en_at.get(s.start.ordinal, "").replace("\n", BR), "SI": s.text.replace("\n", BR)}
+            for s in srt]
+    with st.form(f"edit-{name}"):
+        edited = st.data_editor(pd.DataFrame(rows), disabled=["#", "EN"], hide_index=True, height=450,
+                                use_container_width=True, column_config=WIDE, key=f"ed-{name}")
+        if st.form_submit_button("Save & learn", type="primary"):
+            changed = 0
+            for s, new in zip(srt, edited["SI"]):
+                new = re.sub(r"\s+/\s+", "\n", str(new).strip())  # " / " back to a line break; "24/7" stays
+                if new and new != s.text:
+                    s.text, changed = new, changed + 1
+            srt.save(str(out_path), encoding="utf-8")
+            msg = f"Saved {changed} edited line{'s' * (changed != 1)}."
+            if out_path.with_suffix(".machine.json").exists():
+                n = learn(out_path)
+                msg += f" Learned {n} new correction{'s' * (n != 1)}."
+            elif changed:
+                msg += " Not learned: this file was translated before correction memory existed."
+            st.session_state.learn_msg = msg
+            st.rerun()  # redraw so the sidebar count and the table show the saved state
+    if msg := st.session_state.pop("learn_msg", None):
+        st.success(msg)
     if st.button("Translate again"):
         out_path.unlink()
         st.rerun()
