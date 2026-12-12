@@ -92,7 +92,7 @@ class Brief(BaseModel):
 class Translator:
     def __init__(self, api_key: str | None = None, model: str | None = None,
                  dataset_path: Path = Path("data/dataset.jsonl"), batch_size: int = 50,
-                 context_before: int = 5, context_after: int = 3, temperature: float = 0.4,
+                 context_before: int = 15, context_after: int = 3, temperature: float = 0.4,
                  max_retries: int = 8, tmdb: TMDB | None = None, review: bool = True,
                  corrections_path: Path = DEFAULT_STORE):
         # GEMINI_API_KEY plus optional extra keys in GEMINI_API_KEYS (comma-separated), used in turn
@@ -138,7 +138,14 @@ class Translator:
     def _build_prompt(self, batch: list[tuple[int, str]], before: list[tuple[str, str]],
                       after: list[str], examples: bool = True) -> str:
         parts = []
-        examples = self.retriever.search([t for _, t in batch]) if examples else []
+        if examples:
+            # examples only from films written in spoken spelling, matching the prompt's spelling rule
+            # (9-film test: spoken endings 35% -> 49%, human 56%; chrF unchanged)
+            spoken = self.spoken_sources()
+            examples = [h for h in self.retriever.search([t for _, t in batch], max_total=200)
+                        if not spoken or h["source"] in spoken][:30]
+        else:
+            examples = []
         if examples:
             parts.append("Reference translations from real Sri Lankan subtitles (follow this style):")
             parts += [f"EN: {e['text_input']}\nSI: {e['output']}" for e in examples]
