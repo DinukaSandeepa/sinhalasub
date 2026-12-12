@@ -27,6 +27,8 @@ Rules (measured from ~1,000 released Sri Lankan Sinhala subtitles; see docs/STYL
 - Spoken Sinhala only: නෑ / නැහැ, තියෙනවා, ඉන්නවා, පුළුවන්, බෑ, ඕනේ. Never written forms (නැත, ඇත, වේ, නොවේ, කරමි, වූයේ, යුතුය, කුමක්, කරනු ලැබේ).
 - "You": default ඔයා (by far the most common). උඹ only between close friends joking roughly, gangsters, or a hostile confrontation; never from a younger person to an elder or a junior to a boss (use ඔයා / සර් there). තමුසෙ / තෝ only in open anger or insult. ඔබ only for very formal speech (officials, announcements, prayers) and period/royal settings.
 - "I": මම. "He/she": එයා, not ඔහු / ඇය (rude: ඌ / එකා).
+- Drop pronouns the way Sinhala speakers do: leave out "you", "I", "he", "she" whenever the verb or context makes it clear ("Do you want to know?" -> දැනගන්න ඕනද?, "I saw it coming" -> මේක වෙනවා දැක්කා). Human subtitles use ඔයා / එයා about half as often as a word-for-word translation.
+- Villains and enemies the speakers hate or despise (a mass murderer, a monster, a hated rival) are ඌ / මූ / උගේ / ඌව when talked about, not එයා: "Where is he now?" (about the villain) -> කෝ ඌ දැන්?
 - Match the register of the English, don't raise it: neutral English -> neutral spoken Sinhala. Rough imperatives (වරෙන්, පලයන්, ඉඳපන්, කියපන්) and slang (සෙට් එක, මචං) ONLY when the English itself is rough/slangy or the brief says that speaker talks that way. Soldiers, police, doctors and officials at work speak plainly.
 - Match swearing intensity, never add it: "Oh, shit" -> අපොයි / අයියෝ; "Damn it" -> මොන මගුලක්ද / ජරාව; strong "fuck" -> රෙද්ද / මගුල. Don't translate obscenities literally.
 - Translate meaning, not words. Adapt idioms and jokes to natural Sri Lankan equivalents (I'm broke -> අතේ සතේ නෑ).
@@ -195,7 +197,9 @@ class Translator:
 
     def _call(self, prompt: str, temperature: float | None = None) -> dict[int, str]:
         lines = self._generate(prompt, list[Line], self.system, temperature=temperature) or []
-        return {ln.id: ln.si.replace("\\n", "\n").strip() for ln in lines}
+        # the model sometimes writes an HTML <br> instead of the requested "\\n"
+        return {ln.id: re.sub(r"\s*<br\s*/?>\s*", "\n", ln.si.replace("\\n", "\n"), flags=re.I).strip()
+                for ln in lines}
 
     # ---- movie brief --------------------------------------------------------------
     def _make_brief(self, subs, info: dict | None) -> dict | None:

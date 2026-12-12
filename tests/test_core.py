@@ -221,3 +221,11 @@ def test_learn_from_hand_edits_and_show_past_mistakes(tmp_path, monkeypatch):
     first = prompts[0]
     assert "PAST MISTAKES" in first and "WRONG: ඔබ කොහෙද යන්නේ" in first and "RIGHT: ඔයා කොහෙද යන්නේ?" in first
     assert any("PAST MISTAKES" in p and "REVIEW the draft" in p for p in prompts)
+
+
+def test_call_turns_html_br_into_line_break():
+    t = tr_mod.Translator.__new__(tr_mod.Translator)
+    t.system = ""
+    t._generate = lambda *a, **k: [tr_mod.Line(id=1, si="ඒක වැඩ කරයිද<br>මට අදහසක් නෑ"),
+                                   tr_mod.Line(id=2, si="හරි<BR />යමු")]
+    assert t._call("x") == {1: "ඒක වැඩ කරයිද\nමට අදහසක් නෑ", 2: "හරි\nයමු"}
