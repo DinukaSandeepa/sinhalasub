@@ -63,7 +63,7 @@ Return:
 - names: EVERY person, nickname, pet, place, team, organisation and brand name spoken in the dialogue, plus main TMDB characters. si = Sinhala transliteration by sound (never by meaning). One entry per spelling used in dialogue.
 - relationships: for the main recurring pairs, how A addresses B and which Sinhala register to use, e.g. {"between": "Walter -> Jesse", "address": "උඹ, rough mentor tone"}. Default is ඔයා. Use උඹ/බං/මචං only for close rough friends, gangsters or hostility, ඔබ or ඔයා + සර්/මැඩම් for formal, තෝ/තමුසේ for open hostility.
   What released Sri Lankan subtitles do by genre: Animation/Family almost never use උඹ (keep it gentle); Crime/Thriller/Romance use උඹ only among close friends or enemies; History/War and period films are more formal (ඔබ for royalty and officers, ඔහු/ඇය acceptable); Indian films (Hindi/Tamil/Telugu/Malayalam) use සර් / මැඩම් a lot and මචං / බං between friends.
-- terms: recurring special words that need one fixed translation (ranks, made-up tech, slang), en -> si."""
+- terms: recurring special words that need one fixed translation (ranks, made-up tech, slang), en -> si. Use the Sinhala word Sri Lankan subtitles already use for it (e.g. Infinity Stones -> පාෂාණ), and add a separate entry for each short form the characters actually say ("the stones" -> පාෂාණ) so it stays consistent."""
 
 
 class Line(BaseModel):
@@ -117,6 +117,7 @@ class Translator:
         self.tmdb = tmdb or TMDB()
         self.system = SYSTEM_PROMPT
         self.review = review  # second Gemini pass per batch that fixes wrong meaning / register / timing
+        self.brief: dict | None = None
         self.corrections_path = corrections_path
         self.corrections = Retriever(corrections_path)  # reloaded per file, so new fixes count right away
         log.info("Model: %s | RAG examples: %d", self.model, len(self.retriever))
@@ -275,11 +276,14 @@ class Translator:
         for _ in range(3):
             missing = validate_translations(ids, result)
             spill = _spilled(batch, result) - set(missing)
-            if not missing and not spill:
+            terms = {i: m for i, t in batch if i in result and i not in missing and i not in spill
+                     and (m := _missing_terms(t, result[i], (self.brief or {}).get("terms")))}
+            if not missing and not spill and not terms:
                 break
-            log.warning("Re-translating %d lines (%d invalid, %d with words moved across a split sentence)",
-                        len(missing) + len(spill), len(missing), len(spill))
-            sub = [(i, t) for i, t in batch if i in missing or i in spill]
+            log.warning("Re-translating %d lines (%d invalid, %d with words moved across a split sentence, "
+                        "%d without the brief's fixed terms)", len(missing) + len(spill) + len(terms),
+                        len(missing), len(spill), len(terms))
+            sub = [(i, t) for i, t in batch if i in missing or i in spill or i in terms]
             # long example-heavy prompts make flash-lite drift into other Indic scripts; retry without them
             prompt = self._build_prompt(sub, before, after, examples=False)
             bad = [f"id {i}: {result[i]}" for i in missing if result.get(i)]
@@ -293,12 +297,18 @@ class Translator:
                            "across two ids, and your Sinhala put part of one id's meaning into the other. Each id is "
                            "shown on screen at its own time; keep each id's own words in that id. Rejected:\n" +
                            "\n".join(f"id {i}: EN {dict(batch)[i]!r} -> SI {result[i]!r}" for i in sorted(spill)))
+            if terms:
+                prompt += ("\n\nYOUR PREVIOUS ANSWER DID NOT USE THE MOVIE'S FIXED TERMS. Use exactly these "
+                           "Sinhala words:\n" + "\n".join(
+                               f"id {i}: " + "; ".join(f"{t['en']} = {t['si']}" for t in ts) + f" (you wrote {result[i]!r})"
+                               for i, ts in terms.items()))
             result.update({i: s for i, s in self._call(prompt, temperature=0).items()
-                           if i in missing or i in spill})
+                           if i in missing or i in spill or i in terms})
         result.update(self._last_try(batch, before, after, result))
         if self.review:
             result.update(self._review(batch, before, result))
-        return result
+        names = (self.brief or {}).get("names")
+        return {i: _fix_names(dict(batch)[i], s, names) for i, s in result.items()} if names else result
 
     def _last_try(self, batch, before, after, result: dict[int, str]) -> dict[int, str]:
         """Lines one model keeps getting wrong (e.g. Flash Lite slipping into Tamil letters) get one try on the
@@ -352,6 +362,7 @@ class Translator:
         self.corrections = Retriever(self.corrections_path)
         brief = self.load_brief(in_path, out_path.with_suffix(".brief.json"), subs, tmdb_override) \
             if use_brief else None
+        self.brief = brief
         self.system = SYSTEM_PROMPT + ("\n\n" + render_brief(brief) if brief else "")
         lines = [(s.index, s.text) for s in subs]
         # progress file lets an interrupted run (quota, network) resume without re-paying for done batches
@@ -431,6 +442,44 @@ def _spilled(batch: list[tuple[int, str]], result: dict[int, str]) -> set[int]:
         if (ri > 1.8 and rj < 0.75) or (rj > 1.8 and ri < 0.75):
             out |= {i, j}
     return out
+
+
+def _norm(text: str) -> str:
+    return re.sub(r"[\s\u200d]", "", text)
+
+
+def _en_has(en: str, term: str) -> bool:
+    return bool(re.search(r"\b" + re.escape(term) + r"(?:s|es)?\b", en, re.I))
+
+
+def _missing_terms(en: str, si: str, terms: list[dict] | None) -> list[dict]:
+    """Brief terms whose English appears in the line but whose Sinhala does not."""
+    return [t for t in terms or [] if t.get("en") and t.get("si", "").strip()
+            and _en_has(en, t["en"]) and _norm(t["si"]) not in _norm(si)]
+
+
+_VOWEL_SIGN = re.compile(r"[\u0dcf-\u0ddf\u0df2\u0df3]")
+
+
+def _fix_names(en: str, si: str, names: list[dict] | None) -> str:
+    """Respell vowel-sign slips of the brief's Sinhala names (තානොස් -> තැනොස්, ටොනි -> ටෝනි) in lines that mention
+    that name. Only words whose start differs from the brief spelling in vowel signs alone (same length) change, so
+    case endings are kept (තානොස්ව -> තැනොස්ව) and ordinary words are left alone (සෑම 'every' is not සෑම් 'Sam').
+    No API call."""
+    for n in names or []:
+        target = (n.get("si") or "").strip()
+        if not target or " " in target or len(target) < 3 or not _en_has(en, n.get("en", "")):
+            continue
+
+        def respell(m: re.Match) -> str:
+            w = m.group()
+            head = w[:len(target)]
+            diff = [(a, b) for a, b in zip(head, target) if a != b]
+            if len(head) == len(target) and diff and all(_VOWEL_SIGN.match(a) and _VOWEL_SIGN.match(b) for a, b in diff):
+                return target + w[len(target):]
+            return w
+        si = re.sub(r"[\u0d80-\u0dff\u200d]+", respell, si)
+    return si
 
 
 def _dashes(text: str) -> int:
