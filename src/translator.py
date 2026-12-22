@@ -5,7 +5,9 @@ import logging
 import os
 import re
 import time
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from google import genai
 from google.genai import errors, types
@@ -106,6 +108,7 @@ class Translator:
         self.clients = [genai.Client(api_key=k) for k in keys]
         self.client = self.clients[0]
         self._exhausted: set[tuple[int, str]] = set()  # (key index, model) whose daily quota is used up
+        self._quota_day = _quota_day()
         chain = model or os.getenv("TUNED_MODEL_NAME") or os.getenv("GEMINI_MODEL") or DEFAULT_MODEL
         self.models = [m.strip() for m in chain.split(",") if m.strip()]  # GEMINI_MODEL may be a ranked list
         self.model = self.models[0]
@@ -115,7 +118,8 @@ class Translator:
         # the brief reads the whole script (~20k tokens); a thinking model like Hydrogen takes minutes for it,
         # Flash Lite seconds, and summarising names/tone/terms doesn't need the strongest model
         self.brief_model = os.getenv("GEMINI_BRIEF_MODEL", FALLBACK_MODEL)
-        self.retriever = Retriever(dataset_path)
+        # examples only from films written in spoken spelling, matching the prompt's spelling rule
+        self.retriever = Retriever(dataset_path, spoken_only=True)
         self.batch_size = batch_size
         self.context_before = context_before
         self.context_after = context_after
@@ -132,30 +136,11 @@ class Translator:
         self.corrections = Retriever(corrections_path)  # reloaded per file, so new fixes count right away
         log.info("Model: %s | RAG examples: %d", self.model, len(self.retriever))
 
-    def spoken_sources(self) -> set[str]:
-        """Films in the dataset whose translators write spoken spelling (>= 60% of තියෙන්නෙ / කියල / තමා / මොනාද /
-        ඕනා vs their standard forms, with at least 20 such words): about 150 of ~900 films."""
-        if not hasattr(self, "_spoken"):
-            counts: dict[str, list[int]] = {}
-            for p in self.retriever.pairs:
-                c = counts.setdefault(p["source"], [0, 0])
-                c[0] += len(_SPOKEN.findall(p["output"]))
-                c[1] += len(_STANDARD.findall(p["output"]))
-            self._spoken = {s for s, (sp, st) in counts.items() if sp + st >= 20 and sp / (sp + st) >= 0.6}
-        return self._spoken
-
     # ---- prompt -----------------------------------------------------------------
     def _build_prompt(self, batch: list[tuple[int, str]], before: list[tuple[str, str]],
                       after: list[str], examples: bool = True) -> str:
         parts = []
-        if examples:
-            # examples only from films written in spoken spelling, matching the prompt's spelling rule
-            # (9-film test: spoken endings 35% -> 49%, human 56%; chrF unchanged)
-            spoken = self.spoken_sources()
-            examples = [h for h in self.retriever.search([t for _, t in batch], max_total=200)
-                        if not spoken or h["source"] in spoken][:30]
-        else:
-            examples = []
+        examples = self.retriever.search([t for _, t in batch]) if examples else []
         if examples:
             parts.append("Reference translations from real Sri Lankan subtitles (follow this style):")
             parts += [f"EN: {e['text_input']}\nSI: {e['output']}" for e in examples]
@@ -189,45 +174,67 @@ class Translator:
 
     # ---- API call -----------------------------------------------------------------
     def _generate(self, prompt: str, schema, system: str, model: str | None = None,
-                  temperature: float | None = None):
-        """One structured Gemini call with retries; returns the parsed object or None."""
+                  temperature: float | None = None, tries: int | None = None):
+        """One structured Gemini call with retries; returns the parsed object, or None for an empty/unusable answer.
+        tries: how often to wait and retry (default max_retries); switching key or model doesn't count."""
         config = types.GenerateContentConfig(
             system_instruction=system,
             temperature=self.temperature if temperature is None else temperature,
             response_mime_type="application/json",
             response_schema=schema,
         )
-        for attempt in range(self.max_retries + 1):
+        tries = self.max_retries if tries is None else tries
+        attempt, bad_json, busy_keys = 0, 0, set()
+        while True:
+            name, k = model or self.model, self.clients.index(self.client)
+            if (k, name) in self._exhausted:
+                model = self._reroute(name)
+                if not model:
+                    raise RuntimeError("Gemini daily request quota used up on every key and model; rerun tomorrow "
+                                       "(finished batches are kept), add a key or enable billing")
+                continue
             time.sleep(max(0.0, self._last_call + self.min_interval - time.monotonic()))
             self._last_call = time.monotonic()
             try:
-                resp = self.client.models.generate_content(model=model or self.model, contents=prompt,
-                                                           config=config)
+                resp = self.client.models.generate_content(model=name, contents=prompt, config=config)
                 if resp.parsed is not None:
                     return resp.parsed
-                raw = json.loads(resp.text or "null")  # schema parse failed; validate raw JSON
+                if not resp.text:  # blocked content or an empty answer: the same prompt would fail again
+                    log.warning("%s returned an empty answer", name)
+                    return None
+                raw = json.loads(resp.text)  # schema parse failed; validate raw JSON
                 if schema is Brief:
                     return Brief(**raw)
                 return [Line(**x) for x in raw]
             except errors.APIError as e:
-                retryable = e.code in (429, 500, 502, 503, 504)
-                daily = e.code == 429 and "PerDay" in str(e)
-                if daily or e.code == 404:
-                    nxt = self._reroute(model or self.model, quota=daily)
-                    if nxt:
-                        model = nxt
+                if e.code == 404:  # unknown model: no key will have it
+                    self._exhausted.update((j, name) for j in range(len(self.clients)))
+                    continue
+                if e.code == 429 and "PerDay" in str(e):
+                    self._exhausted.add((k, name))
+                    continue
+                if e.code == 429:  # per-minute limit is per key: use another key before waiting
+                    busy_keys.add(k)
+                    free = next((j for j in range(len(self.clients))
+                                 if j not in busy_keys and (j, name) not in self._exhausted), None)
+                    if free is not None:
+                        self.client = self.clients[free]
                         continue
-                if daily:
-                    raise RuntimeError("Gemini daily request quota used up; rerun tomorrow "
-                                       "(finished batches are kept) or enable billing") from e
-                if not retryable or attempt == self.max_retries:
+                    busy_keys.clear()
+                if e.code not in (429, 500, 502, 503, 504) or attempt >= tries:
                     raise
+                attempt += 1
+                if e.code != 429 and attempt > 2 and (nxt := self._next_model(name, k)):
+                    log.warning("%s overloaded (%s); trying %s for this request", name, e.code, nxt)
+                    model = nxt
+                    continue
                 hint = re.search(r"retryDelay['\"]?:\s*['\"](\d+)", str(e))  # server-suggested wait
-                wait = int(hint.group(1)) + 1 if hint else min(120, 2 ** attempt * 10)
+                wait = int(hint.group(1)) + 1 if hint else min(120, 2 ** (attempt - 1) * 10)
                 log.warning("API error %s, retry in %ss", e.code, wait)
                 time.sleep(wait)
-            except (ValueError, TypeError, json.JSONDecodeError) as e:
-                if attempt == self.max_retries:
+            except (ValueError, TypeError) as e:  # includes JSONDecodeError
+                bad_json += 1
+                if bad_json > 2:  # every retry costs one of a strong model's ~20 daily requests
                     log.error("Unparseable response: %s", e)
                     return None
                 log.warning("Bad JSON response, retrying")
@@ -235,34 +242,37 @@ class Translator:
                 # dropped connections / timeouts from the SDK's HTTP layer (httpx, httpcore, sockets)
                 transient = isinstance(e, (ConnectionError, TimeoutError)) or \
                     type(e).__module__.split(".")[0] in ("httpx", "httpx2", "httpcore", "requests")
-                if not transient or attempt == self.max_retries:
+                if not transient or attempt >= tries:
                     raise
-                wait = min(120, 2 ** attempt * 10)
+                attempt += 1
+                wait = min(120, 2 ** (attempt - 1) * 10)
                 log.warning("Network error (%s), retry in %ss", type(e).__name__, wait)
                 time.sleep(wait)
-        return None
 
-    def _reroute(self, model: str, quota: bool) -> str | None:
-        """After a daily-quota (or unknown-model) error: the same model on the next key with quota left, then the
-        next models in the ranked list (any key), then the fallback model. Switches self.client/self.model."""
-        k = self.clients.index(self.client)
-        self._exhausted.add((k, model))
-        if not quota:  # unknown model: no key will have it
-            self._exhausted.update((j, model) for j in range(len(self.clients)))
-        later = self.models[self.models.index(model) + 1:] if model in self.models else []
-        candidates = list(dict.fromkeys(([model] if quota else []) + later +
-                                        ([self.fallback_model] if self.fallback_model else [])))
-        for m in candidates:
+    def _later_models(self, name: str) -> list[str]:
+        """Models to use after `name`: the rest of the ranked list, then the fallback model."""
+        later = self.models[self.models.index(name) + 1:] if name in self.models else []
+        return [m for m in dict.fromkeys(later + [self.fallback_model]) if m and m != name]
+
+    def _next_model(self, name: str, k: int) -> str | None:
+        return next((m for m in self._later_models(name) if (k, m) not in self._exhausted), None)
+
+    def _reroute(self, name: str) -> str | None:
+        """`name` has no quota on the current key: the same model on the next key with quota left, else the next
+        model in the ranked list (any key), else the fallback. Switches self.client/self.model for the run."""
+        for m in [name] + self._later_models(name):
             for j in range(len(self.clients)):
                 if (j, m) not in self._exhausted:
-                    log.warning("key %d/%d: %s %s; continuing with key %d/%d on %s", k + 1, len(self.clients), model,
-                                "daily quota used up" if quota else "not available", j + 1, len(self.clients), m)
+                    log.warning("%s: daily quota used up or not available on key %d/%d; continuing with key %d/%d on %s",
+                                name, self.clients.index(self.client) + 1, len(self.clients), j + 1,
+                                len(self.clients), m)
                     self.client, self.model = self.clients[j], m
                     return m
         return None
 
-    def _call(self, prompt: str, temperature: float | None = None, model: str | None = None) -> dict[int, str]:
-        lines = self._generate(prompt, list[Line], self.system, model=model, temperature=temperature) or []
+    def _call(self, prompt: str, temperature: float | None = None, model: str | None = None,
+              tries: int | None = None) -> dict[int, str]:
+        lines = self._generate(prompt, list[Line], self.system, model=model, temperature=temperature, tries=tries) or []
         # the model sometimes writes an HTML <br> instead of the requested "\\n"
         return {ln.id: re.sub(r"\s*<br\s*/?>\s*", "\n", ln.si.replace("\\n", "\n"), flags=re.I).strip()
                 for ln in lines}
@@ -274,11 +284,19 @@ class Translator:
                   f"\n\nFULL ENGLISH DIALOGUE:\n{script}")
         model = self.brief_model or (self.model if not self.model.startswith("tunedModels/") else
                                      (os.getenv("GEMINI_MODEL") or DEFAULT_MODEL).split(",")[0].strip())
-        saved = self.client, self.model  # a quota switch while building the brief must not change the translator's model
-        try:
-            brief = self._generate(prompt, Brief, BRIEF_PROMPT, model=model)
-        finally:
-            self.client, self.model = saved
+        brief, options = None, list(dict.fromkeys([model, self.model]))
+        for m in options:
+            saved = self.client, self.model  # a quota switch while building the brief must not change the translator's model
+            try:
+                brief = self._generate(prompt, Brief, BRIEF_PROMPT, model=m, tries=2 if m != options[-1] else None)
+            except Exception as e:
+                if m == options[-1]:
+                    raise
+                log.warning("Brief on %s failed (%s); using %s", m, e, options[-1])
+            finally:
+                self.client, self.model = saved
+            if brief:
+                break
         if not brief:
             return None
         b = brief.model_dump()
@@ -309,12 +327,21 @@ class Translator:
     def _translate_batch(self, batch, before, after) -> dict[int, str]:
         ids = [i for i, _ in batch]
         result = {i: s for i, s in self._call(self._build_prompt(batch, before, after)).items() if i in ids}
+        if not result and len(batch) > 1:
+            # nothing came back (content block, unusable JSON): halve it so one line can't lose the whole batch
+            mid = len(batch) // 2
+            first = self._translate_batch(batch[:mid], before, [t for _, t in batch[mid:]][:self.context_after])
+            done = before + [(t, first[i]) for i, t in batch[:mid] if i in first]
+            return {**first, **self._translate_batch(batch[mid:], done[-self.context_before:], after)}
         # re-ask only for bad ids, showing the model its mistake; temperature 0 makes a repeat less likely
-        for _ in range(3):
+        brief_terms = (self.brief or {}).get("terms")
+        for attempt in range(3):
             missing = validate_translations(ids, result)
-            spill = _spilled(batch, result) - set(missing)
-            terms = {i: m for i, t in batch if i in result and i not in missing and i not in spill
-                     and (m := _missing_terms(t, result[i], (self.brief or {}).get("terms")))}
+            spill, terms = set(), {}
+            if attempt == 0:  # usable lines with a timing/term problem get one retry; unusable ones up to three
+                spill = _spilled(batch, result) - set(missing)
+                terms = {i: m for i, t in batch if i in result and i not in missing and i not in spill
+                         and (m := _missing_terms(t, result[i], brief_terms))}
             if not missing and not spill and not terms:
                 break
             log.warning("Re-translating %d lines (%d invalid, %d with words moved across a split sentence, "
@@ -339,8 +366,9 @@ class Translator:
                            "Sinhala words:\n" + "\n".join(
                                f"id {i}: " + "; ".join(f"{t['en']} = {t['si']}" for t in ts) + f" (you wrote {result[i]!r})"
                                for i, ts in terms.items()))
+            # a retry must not replace a usable line with an unusable one
             result.update({i: s for i, s in self._call(prompt, temperature=0).items()
-                           if i in missing or i in spill or i in terms})
+                           if i in missing or ((i in spill or i in terms) and not validate_translations([i], {i: s}))})
         result.update(self._last_try(batch, before, after, result))
         if self.review:
             result.update(self._review(batch, before, result))
@@ -361,8 +389,8 @@ class Translator:
         saved = self.client, self.model  # a quota error here must not switch the whole run
         try:
             out = self._call(self._build_prompt([(i, t) for i, t in batch if i in missing], before, after,
-                                                examples=False), temperature=0, model=alt)
-        except RuntimeError as e:
+                                                examples=False), temperature=0, model=alt, tries=2)
+        except Exception as e:  # optional step: never stop the translation for it
             log.warning("Last try failed: %s", e)
             out = {}
         finally:
@@ -383,14 +411,16 @@ class Translator:
             json.dumps(items, ensure_ascii=False)
         saved = self.client, self.model  # running out of review quota must not switch or stop the translation
         try:
-            out = self._call(prompt, temperature=0.2, model=self.review_model or None)
-        except RuntimeError as e:
+            out = self._call(prompt, temperature=0.2, model=self.review_model or None, tries=2)
+        except Exception as e:  # optional step: never stop the translation for it
             log.warning("Review skipped: %s", e)
             out = {}
         finally:
             self.client, self.model = saved
+        en, terms = dict(batch), (self.brief or {}).get("terms")
         fixes = {i: s for i, s in out.items()
-                 if i in result and s != result[i] and not validate_translations([i], {i: s})
+                 if i in result and s != result[i]
+                 and len(_missing_terms(en[i], s, terms)) <= len(_missing_terms(en[i], result[i], terms)) and not validate_translations([i], {i: s})
                  and _dashes(s) == _dashes(result[i])}  # a dash marks a speaker change; the review must not move them
         # a fix must not create a new timing spill
         before_spill = _spilled(batch, result)
@@ -409,47 +439,59 @@ class Translator:
         subs = load_clean_srt(in_path)
         if not subs:
             raise ValueError(f"No dialogue found in {in_path}")
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        if self._quota_day != _quota_day():  # the UI keeps one translator for days: quotas are back, start at the top
+            self._quota_day = _quota_day()
+            self._exhausted.clear()
+            self.client, self.model = self.clients[0], self.models[0]
         self.corrections = Retriever(self.corrections_path)
         brief = self.load_brief(in_path, out_path.with_suffix(".brief.json"), subs, tmdb_override) \
             if use_brief else None
         self.brief = brief
         self.system = SYSTEM_PROMPT + ("\n\n" + render_brief(brief) if brief else "")
-        lines = [(s.index, s.text) for s in subs]
+        # cues without letters ("1984.", "3... 2...") stay as they are; they can't come back as Sinhala
+        lines = [(s.index, s.text) for s in subs if any(c.isalpha() for c in s.text)]
+        en = dict(lines)
         self.speakers = {s.index: getattr(s, "speaker", "") for s in subs}  # SDH speaker tags, shown as hints
         # progress file lets an interrupted run (quota, network) resume without re-paying for done batches
         partial = out_path.with_suffix(".partial.json")
         translated: dict[int, str] = {}
         if partial.exists():
-            translated = {int(k): v for k, v in json.loads(partial.read_text(encoding="utf-8")).items()}
+            saved = {int(k): v for k, v in json.loads(partial.read_text(encoding="utf-8")).items()}
+            # [en, si]: reuse a line only if its English is unchanged (older files hold just si)
+            translated = {i: v if isinstance(v, str) else v[1] for i, v in saved.items()
+                          if isinstance(v, str) or v[0] == en.get(i)}
             log.info("Resuming: %d lines already translated", len(translated))
 
-        for start in tqdm(range(0, len(lines), self.batch_size), desc=in_path.name, unit="batch"):
-            todo = set(validate_translations([i for i, _ in lines[start:start + self.batch_size]], translated))
+        for start, end in tqdm(_batches(lines, self.batch_size), desc=in_path.name, unit="batch"):
+            todo = set(validate_translations([i for i, _ in lines[start:end]], translated))
             if not todo:
                 continue  # done in an earlier run
-            batch = [(i, t) for i, t in lines[start:start + self.batch_size] if i in todo]
+            batch = [(i, t) for i, t in lines[start:end] if i in todo]
             before = [(t, translated[i]) for i, t in lines[max(0, start - self.context_before):start]
-                      if i in translated]
-            after = [t for _, t in lines[start + self.batch_size:start + self.batch_size + self.context_after]]
+                      if not validate_translations([i], translated)]  # garbled context invites more of the same
+            after = [t for _, t in lines[end:end + self.context_after]]
             new = self._translate_batch(batch, before, after)
             translated.update(new)
-            partial.write_text(json.dumps(translated, ensure_ascii=False), encoding="utf-8")
+            tmp = partial.with_suffix(".tmp")  # replace in one step: a crash mid-write must not lose the progress
+            tmp.write_text(json.dumps({i: [en.get(i), v] for i, v in translated.items()}, ensure_ascii=False),
+                           encoding="utf-8")
+            tmp.replace(partial)
             if on_progress:
                 on_progress(len(translated), len(lines), [(t, new[i]) for i, t in batch if i in new])
 
         failed = validate_translations([i for i, _ in lines], translated)
         if failed:
             log.warning("%d lines left in English (ids: %s)", len(failed), failed[:20])
+        done = en.keys() - set(failed)
         for s in subs:
-            if s.index not in failed:
+            if s.index in done:
                 s.text = translated[s.index]
 
-        out_path.parent.mkdir(parents=True, exist_ok=True)
         subs.save(str(out_path), encoding="utf-8")
         # what the machine wrote, so `main.py learn` can diff a hand-edited copy against it
-        en = dict(lines)
         out_path.with_suffix(".machine.json").write_text(json.dumps(
-            [{"start": s.start.ordinal, "en": en[s.index], "si": s.text} for s in subs if s.index not in failed],
+            [{"start": s.start.ordinal, "en": en[s.index], "si": s.text} for s in subs if s.index in done],
             ensure_ascii=False), encoding="utf-8")
         partial.unlink(missing_ok=True)
         return out_path
@@ -478,6 +520,22 @@ def render_brief(b: dict) -> str:
     if b.get("terms"):
         parts.append("Fixed terms: " + "; ".join(f"{t['en']} = {t['si']}" for t in b["terms"]))
     return "\n".join(parts)
+
+
+def _quota_day():
+    """Gemini's free daily quotas reset at midnight Pacific time."""
+    return datetime.now(ZoneInfo("America/Los_Angeles")).date()
+
+
+def _batches(lines: list[tuple[int, str]], size: int) -> list[tuple[int, int]]:
+    """(start, end) ranges of about `size` lines, extended by up to 10% so a sentence isn't cut between requests."""
+    out, start = [], 0
+    while start < len(lines):
+        end = min(start + size, len(lines))
+        end = next((e for e in range(end, min(end + size // 10, len(lines)) + 1) if not _runs_on(lines[e - 1][1])), end)
+        out.append((start, end))
+        start = end
+    return out
 
 
 def _spilled(batch: list[tuple[int, str]], result: dict[int, str]) -> set[int]:
@@ -509,9 +567,6 @@ def _missing_terms(en: str, si: str, terms: list[dict] | None) -> list[dict]:
             and _en_has(en, t["en"]) and _norm(t["si"]) not in _norm(si)]
 
 
-_W = r"(?<![\u0d80-\u0dff\u200d])(?:{})(?![\u0d80-\u0dff\u200d])"
-_SPOKEN = re.compile(_W.format(r"[\u0d80-\u0dff\u200d]+න්නෙ|කියල|තමා|මොනාද|ඕනා"))
-_STANDARD = re.compile(_W.format(r"[\u0d80-\u0dff\u200d]+න්නේ|කියලා|තමයි|මොනවද|ඕනේ"))
 _VOWEL_SIGN = re.compile(r"[\u0dcf-\u0ddf\u0df2\u0df3]")
 
 
@@ -541,7 +596,13 @@ def _fix_names(en: str, si: str, names: list[dict] | None) -> str:
 _EMPH = re.compile(r"(?<![\u0d80-\u0dff\u200d])(ඒක|මේක|ඕක|අරක|මම|මං|මට|මගේ|අපි|අපිට|ඔයා|ඔයාට|එයා|එයාට|දැන්|මෙතන|එතන|අද|ඒ)"
                    r"\s+නම්(?![\u0d80-\u0dff\u200d])")
 _PAN = re.compile(r"(?<![\u0d80-\u0dff\u200d])([\u0d80-\u0dff\u200d]+)පන්(?![\u0d80-\u0dff\u200d])")
-_PAN_IRREGULAR = {"ඉඳ": "ඉන්න", "ඇර": "අරින්න", "දී": "දෙන්න", "ඇහැර": "ඇහැරෙන්න", "හිට": "හිටින්න", "වැටි": "වැටෙන්න"}
+# only commands seen in human subtitles: other words end in පන් too (ජපන් 'Japanese'), and many verbs are irregular
+_PAN_PLAIN = {v: v + "න්න" for v in (
+    "කිය කර බල අහ දා නවත්ත ගහ උ වහ තිය කටවහ දුව පෙන්න මර අල්ල උස්ස හිත ගලව හොය කප එව හරව හද කතාකර නට එලව නවත්ව "
+    "ලිහ උර යව කියව ගෙනිය ඉල්ල").split()} | {
+    "ඉඳ": "ඉන්න", "ඉද": "ඉන්න", "හිට": "ඉන්න", "ඇර": "අරින්න", "දී": "දෙන්න", "දි": "දෙන්න", "ඇහැර": "ඇහැරෙන්න",
+    "නැගිට": "නැගිටින්න", "නැග": "නගින්න", "කා": "කන්න", "බී": "බොන්න", "අතෑර": "අතාරින්න", "අතැර": "අතාරින්න",
+    "අතඇර": "අතාරින්න", "අතහැර": "අතහරින්න", "ඇද": "අදින්න", "පැන": "පනින්න"}
 _ROUGH_EN = re.compile(r"\b(fuck\w*|shit\w*|damn\w*|hell|bastard|bitch\w*|ass(hole)?|shut up|get out|idiot|moron|"
                        r"screw|stupid|piss\w*|dick)\b", re.I)
 _ROUGH_SI = re.compile(r"(?<![\u0d80-\u0dff\u200d])(උඹ|උඹට|උඹේ|උඹව|උඹලා|තෝ|තොට|තොගේ|තමුසෙ|තමුසේ)(?![\u0d80-\u0dff\u200d])")
@@ -550,9 +611,10 @@ _ROUGH_SI = re.compile(r"(?<![\u0d80-\u0dff\u200d])(උඹ|උඹට|උඹේ|�
 def _tone_down(en: str, si: str) -> str:
     """Drop emphatic 'as for X' නම් after pronouns, and soften rough -පන් commands (ඉඳපන් -> ඉන්න) unless the English is
     rough or the line is deliberately rough (උඹ / තෝ). 9-film test: Gemini used -පන් 14x and emphatic නම් ~3x vs human."""
-    si = _EMPH.sub(r"\1", si)
+    if not re.search(r"\bif\b", en, re.I):  # "if I were you" -> මම ඔයා නම්: there නම් is the "if"
+        si = _EMPH.sub(r"\1", si)
     if not _ROUGH_EN.search(en) and not _ROUGH_SI.search(si):
-        si = _PAN.sub(lambda m: _PAN_IRREGULAR.get(m.group(1), m.group(1) + "න්න"), si)
+        si = _PAN.sub(lambda m: _PAN_PLAIN.get(m.group(1), m.group()), si)
     return si
 
 
@@ -569,4 +631,5 @@ def _dashes(text: str) -> int:
 
 def _runs_on(text: str) -> bool:
     """True if a cue's sentence continues in the next cue (no closing punctuation)."""
-    return not text.rstrip().rstrip('"\'”’)]').endswith((".", "?", "!", "…", "♪", ":"))
+    # a closing dash is an interrupted speaker ("we don't have time for--"), not a sentence that goes on
+    return not text.rstrip().rstrip('"\'”’)]').endswith((".", "?", "!", "…", "♪", ":", "-", "–", "—"))

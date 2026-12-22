@@ -399,3 +399,143 @@ def test_ranked_model_list_moves_down_on_daily_quota(monkeypatch):
     dead.add("model-b")
     t._call("y")
     assert used == ["model-a", "model-b", "model-b", "lite-model"] and t.model == "lite-model"
+
+
+# ---- failure handling: a fake Gemini that answers per (key, model) --------------------------------
+def _daily():
+    from google.genai import errors
+    return errors.ClientError(429, {"error": {"code": 429, "message": "GenerateRequestsPerDayPerProjectPerModel"}})
+
+
+def _busy(code=503):
+    from google.genai import errors
+    return errors.APIError(code, {"error": {"code": code, "message": "busy"}})
+
+
+def _answer(contents, si="හරි"):
+    items = json.loads(contents.split("{id, si}:\n")[1].split("\n")[0]) if "{id, si}:\n" in contents else []
+    return SimpleNamespace(parsed=[tr_mod.Line(id=x["id"], si=si) for x in items], text=None)
+
+
+def _translator(monkeypatch, reply, models="m1,m2", keys=("k1", "k2"), **kw):
+    """reply(key, model, contents, config) -> response or exception. Returns translator, call log, waits."""
+    calls, waits = [], []
+
+    def client(api_key):
+        def generate_content(model, contents, config):
+            calls.append((api_key, model))
+            r = reply(api_key, model, contents, config)
+            if isinstance(r, Exception):
+                raise r
+            return r
+        return SimpleNamespace(models=SimpleNamespace(generate_content=generate_content))
+
+    monkeypatch.setattr(tr_mod.genai, "Client", client)
+    monkeypatch.setattr(tr_mod.time, "sleep", lambda s: waits.append(s) if s > 1 else None)
+    monkeypatch.setenv("GEMINI_API_KEY", keys[0])
+    monkeypatch.setenv("GEMINI_API_KEYS", ",".join(keys[1:]))
+    none = tr_mod.Path("/nonexistent")
+    t = tr_mod.Translator(model=models, dataset_path=none, corrections_path=none,
+                          tmdb=SimpleNamespace(lookup=lambda *a: None), **{"review": False, **kw})
+    t.fallback_model = t.review_model = t.brief_model = "lite"
+    return t, calls, waits
+
+
+def _srt(path, *lines):
+    path.write_text("\n".join(f"{i}\n00:00:{i:02d},000 --> 00:00:{i:02d},900\n{t}\n" for i, t in enumerate(lines, 1)),
+                    encoding="utf-8")
+    return path
+
+
+def test_many_exhausted_models_still_reach_the_fallback(monkeypatch):
+    models = ",".join(f"m{i}" for i in range(5))
+    t, calls, _ = _translator(monkeypatch, lambda k, m, c, g: _answer(c) if m == "lite" else _daily(), models)
+    assert t._translate_batch([(1, "Hi.")], [], []) == {1: "හරි"} and calls[-1] == ("k1", "lite")
+    n = len(calls)
+    t._translate_batch([(1, "Hi.")], [], [])
+    assert len(calls) == n + 1  # known-empty quotas aren't tried again
+
+
+def test_minute_limit_uses_the_other_key_without_waiting(monkeypatch):
+    t, calls, waits = _translator(monkeypatch, lambda k, m, c, g: _busy(429) if k == "k1" else _answer(c))
+    assert t._translate_batch([(1, "Hi.")], [], []) == {1: "හරි"}
+    assert calls == [("k1", "m1"), ("k2", "m1")] and not waits
+
+
+def test_overloaded_model_hands_the_request_to_the_next(monkeypatch):
+    t, calls, waits = _translator(monkeypatch, lambda k, m, c, g: _busy() if m == "m1" else _answer(c))
+    assert t._translate_batch([(1, "Hi.")], [], []) == {1: "හරි"}
+    assert calls[-1][1] == "m2" and sum(waits) == 30 and t.model == "m1"  # only this request moved
+
+
+def test_failing_review_or_brief_does_not_stop_the_film(tmp_path, monkeypatch):
+    def reply(k, m, c, g):
+        if m == "lite":
+            return _busy()
+        return SimpleNamespace(parsed=tr_mod.Brief(setting="", tone="", names=[], relationships=[], terms=[]),
+                               text=None) if g.response_schema is tr_mod.Brief else _answer(c)
+    t, calls, waits = _translator(monkeypatch, reply, review=True)
+    out = t.translate_file(_srt(tmp_path / "a.srt", "Hi."), tmp_path / "new" / "a.si.srt")  # new folder too
+    assert load_clean_srt(out)[0].text == "හරි" and (tmp_path / "new" / "a.si.brief.json").exists()
+    assert t.model == "m1" and sum(waits) <= 60
+
+
+def test_blocked_line_does_not_lose_its_batch(monkeypatch):
+    t, calls, _ = _translator(monkeypatch, lambda k, m, c, g:
+                              SimpleNamespace(parsed=None, text=None) if "BLOCKED" in c.split("{id, si}:\n")[1].split("\n")[0]
+                              else _answer(c))
+    lines = [(i, "BLOCKED" if i == 5 else "Hi.") for i in range(1, 9)]
+    assert sorted(t._translate_batch(lines, [], [])) == [1, 2, 3, 4, 6, 7, 8] and len(calls) < 15
+
+
+def test_new_quota_day_starts_at_the_best_model_again(tmp_path, monkeypatch):
+    t, calls, _ = _translator(monkeypatch, lambda k, m, c, g: _answer(c))
+    t.model, t._exhausted, t._quota_day = "lite", {(0, "m1"), (1, "m1")}, None
+    t.translate_file(_srt(tmp_path / "a.srt", "Hi."), tmp_path / "a.si.srt", use_brief=False)
+    assert calls[0] == ("k1", "m1")
+
+
+def test_resume_reuses_only_lines_whose_english_is_unchanged(tmp_path, monkeypatch):
+    t, calls, _ = _translator(monkeypatch, lambda k, m, c, g: _answer(c))
+    (tmp_path / "a.si.partial.json").write_text(json.dumps({"1": ["Hi.", "ආයුබෝවන්"], "2": ["Old line.", "පරණ"]}))
+    out = t.translate_file(_srt(tmp_path / "a.srt", "Hi.", "New line.", "1984."), tmp_path / "a.si.srt", use_brief=False)
+    assert [s.text for s in load_clean_srt(out)] == ["ආයුබෝවන්", "හරි", "1984."] and len(calls) == 1
+
+
+def test_retry_and_review_never_make_a_line_worse(monkeypatch):
+    t, calls, _ = _translator(monkeypatch, lambda k, m, c, g:
+                              SimpleNamespace(parsed=[tr_mod.Line(id=1, si="ගල් කෝ?")], text=None) if "REVIEW" in c
+                              else _answer(c, "பாறை" if "FIXED TERMS" in c else "මැණික් කෝ?"), review=True)
+    t.brief = {"terms": [{"en": "stone", "si": "පාෂාණ"}]}
+    assert t._translate_batch([(1, "Where are the stones?")], [], [])[1] in ("මැණික් කෝ?", "ගල් කෝ?")
+    assert len(calls) == 3  # draft, one term retry (Tamil answer ignored), review
+    t.review, t.brief = True, {"terms": [{"en": "stone", "si": "මැණික්"}]}
+    assert t._translate_batch([(1, "Where are the stones?")], [], []) == {1: "මැණික් කෝ?"}  # review may not drop it
+
+
+def test_batches_end_at_sentence_ends():
+    lines = [(i, "and so" if i in (20, 21) else "Yes.") for i in range(1, 51)]
+    assert tr_mod._batches(lines, 20) == [(0, 22), (22, 42), (42, 50)]
+    assert not tr_mod._runs_on("No, we don't have time for--") and tr_mod._runs_on("If you go")
+
+
+def test_tone_down_leaves_if_and_other_words_alone():
+    assert tr_mod._tone_down("If I were you...", "මම ඔයා නම්...") == "මම ඔයා නම්..."
+    assert tr_mod._tone_down("I like Japanese food.", "මම ජපන් කෑමට කැමතියි.") == "මම ජපන් කෑමට කැමතියි."
+    assert tr_mod._tone_down("Eat. Drink.", "කාපන්. බීපන්.") == "කන්න. බොන්න."
+
+
+def test_editing_a_line_again_replaces_its_correction(tmp_path):
+    from src.corrections import add
+    store, fix = tmp_path / "c.jsonl", {"text_input": "Hi.", "wrong": "x", "source": "a"}
+    assert add([{**fix, "output": "හායි"}], store) == 1 and add([{**fix, "output": "හලෝ"}], store) == 1
+    assert add([{**fix, "output": "හලෝ"}], store) == 0
+    assert [json.loads(x)["output"] for x in store.read_text(encoding="utf-8").splitlines()] == ["හලෝ"]
+
+
+def test_spoken_only_retriever_indexes_spoken_films(tmp_path):
+    rows = [{"text_input": f"line {i}", "output": o, "source": src} for i in range(20)
+            for src, o in (("spoken", "ඔයා යන්නෙ"), ("standard", "ඔයා යන්නේ"))]
+    p = tmp_path / "d.jsonl"
+    p.write_text("\n".join(json.dumps(r) for r in rows))
+    assert {x["source"] for x in Retriever(p, spoken_only=True).pairs} == {"spoken"} and len(Retriever(p)) == 40

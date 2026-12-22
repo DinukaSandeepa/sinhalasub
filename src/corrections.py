@@ -14,16 +14,19 @@ DEFAULT_STORE = Path("data/corrections.jsonl")
 
 
 def add(items: list[dict], store: Path = DEFAULT_STORE) -> int:
-    """Append new corrections (deduplicated on English + fixed Sinhala). Returns how many were new."""
-    seen = set()
-    if store.exists():
-        seen = {(c["text_input"], c["output"]) for c in
-                (json.loads(line) for line in store.read_text(encoding="utf-8").splitlines() if line.strip())}
-    new = [c for c in items if (c["text_input"], c["output"]) not in seen]
+    """Store corrections; editing the same line again replaces its earlier fix. Returns how many were new."""
+    def key(c):
+        return c["text_input"], c.get("wrong", ""), c.get("source", "")
+    old = [json.loads(line) for line in store.read_text(encoding="utf-8").splitlines() if line.strip()] \
+        if store.exists() else []
+    stored = {key(c): c["output"] for c in old}
+    new = {key(c): c for c in items if stored.get(key(c)) != c["output"]}
     if new:
         store.parent.mkdir(parents=True, exist_ok=True)
-        with store.open("a", encoding="utf-8") as f:
-            f.writelines(json.dumps(c, ensure_ascii=False) + "\n" for c in new)
+        rows = [c for c in old if key(c) not in new] + list(new.values())
+        tmp = store.with_suffix(".tmp")
+        tmp.write_text("".join(json.dumps(c, ensure_ascii=False) + "\n" for c in rows), encoding="utf-8")
+        tmp.replace(store)
     return len(new)
 
 

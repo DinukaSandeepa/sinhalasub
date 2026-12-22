@@ -47,9 +47,6 @@ def run(tr, variant, movie, pairs, lexicon):
         hits = orig_search(tr.retriever, queries, k_per_query=6, max_total=200, min_score=min_score)
         # held out: never show this movie's lines, including other releases of the same film
         hits = [h for h in hits if h["source"] != movie and not (tid and (META.get(h["source"]) or {}).get("tmdb_id") == tid)]
-        if v.get("spoken_examples"):  # only films written in spoken spelling
-            spoken = tr.spoken_sources()
-            hits = [h for h in hits if h["source"] in spoken]
         if v.get("genre_rag") and genres:
             same = [h for h in hits if genres & set((META.get(h["source"]) or {}).get("genres", []))]
             hits = same + [h for h in hits if h not in same]

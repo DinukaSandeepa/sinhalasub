@@ -2,7 +2,7 @@
 Sinhala subtitle aligned by timing.
 
 Usage: python scripts/study/segment_eval.py TAG --en EN.srt --si HUMAN_SI.srt --brief BRIEF.json
-         [--start 300] [--n 300] [--context 5] [--spoken-examples] [--model gemini-3.5-flash-lite] [--exclude endgame]
+         [--start 300] [--n 300] [--context 5] [--model gemini-3.5-flash-lite] [--exclude endgame]
 Results cached in data/study/segment/TAG.json; prints chrF and style counts next to the human's.
 """
 import argparse
@@ -49,7 +49,6 @@ def main():
     ap.add_argument("--start", type=int, default=300)
     ap.add_argument("--n", type=int, default=300)
     ap.add_argument("--context", type=int, default=5)
-    ap.add_argument("--spoken-examples", action="store_true")
     ap.add_argument("--review", action="store_true", help="run the second Gemini pass per batch")
     ap.add_argument("--model", default="gemini-3.5-flash-lite")
     ap.add_argument("--exclude", default="endgame", help="hide example lines whose source contains this")
@@ -77,11 +76,9 @@ def main():
         tr.corrections = T.Retriever(Path("/nonexistent"))
         brief = json.loads(Path(a.brief).read_text()) if a.brief else None
         tr.brief, tr.system = brief, T.SYSTEM_PROMPT + ("\n\n" + T.render_brief(brief) if brief else "")
-        spoken = tr.spoken_sources() if a.spoken_examples else None
         orig = tr.retriever.search
         tr.retriever.search = lambda q, **kw: [h for h in orig(q, **{**kw, "max_total": 200})
-                                               if not held_out(h["source"])
-                                               and (spoken is None or h["source"] in spoken)][:kw.get("max_total", 30)]
+                                               if not held_out(h["source"])][:kw.get("max_total", 30)]
         lines = [(s.index, s.text) for s in en]
         hyp = {}
         for b in range(0, len(lines), tr.batch_size):

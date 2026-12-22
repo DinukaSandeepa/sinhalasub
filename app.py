@@ -27,7 +27,7 @@ WIDE = {c: st.column_config.TextColumn(width="medium") for c in ("EN", "SI")}
 st.set_page_config(page_title="Sinhala Sub Translator", layout="wide")
 
 
-@st.cache_resource(show_spinner="Loading example dataset (about 20 s, first time only)...")
+@st.cache_resource(show_spinner="Loading example dataset (about 10 s, first time only)...")
 def get_translator(model: str, review: bool, keys: str = "") -> Translator:
     """Cached per model/review/keys: a new key in .env gives a fresh translator that uses it."""
     return Translator(model=model, review=review)
