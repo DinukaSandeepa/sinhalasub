@@ -539,3 +539,12 @@ def test_spoken_only_retriever_indexes_spoken_films(tmp_path):
     p = tmp_path / "d.jsonl"
     p.write_text("\n".join(json.dumps(r) for r in rows))
     assert {x["source"] for x in Retriever(p, spoken_only=True).pairs} == {"spoken"} and len(Retriever(p)) == 40
+
+
+def test_tmdb_uses_ipv4_only():
+    import socket
+
+    import urllib3.util.connection
+
+    import src.movie_context  # noqa: F401  (sets the flag on import)
+    assert urllib3.util.connection.allowed_gai_family() == socket.AF_INET

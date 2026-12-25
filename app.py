@@ -51,7 +51,7 @@ def gemini_status(box):
         logger.removeHandler(handler)
 
 
-@st.cache_data(show_spinner=False, ttl=3600)
+@st.cache_data(show_spinner="Searching TMDB...", ttl=3600)
 def tmdb_search(kind: str, title: str, year: str) -> list[dict]:
     return TMDB().search(kind, title, year or None)
 

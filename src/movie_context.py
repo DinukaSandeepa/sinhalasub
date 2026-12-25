@@ -4,8 +4,13 @@ import os
 import re
 
 import requests
+import urllib3.util.connection
 
 from .utils import guess_media
+
+# Where IPv6 is broken, requests waits out the timeout on each of TMDB's 8 IPv6 addresses (~160 s) before trying IPv4.
+# shortcut: turns IPv6 off for every requests call in the process; revisit if run on an IPv6-only network.
+urllib3.util.connection.HAS_IPV6 = False
 
 log = logging.getLogger(__name__)
 API = "https://api.themoviedb.org/3"
